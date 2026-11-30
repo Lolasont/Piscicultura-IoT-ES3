@@ -1,0 +1,27 @@
+{
+  "nota": "Solo pruebas de interoperabilidad; no usar clave real ni ejecutar estos comandos de prueba sobre hardware.",
+  "key_ascii": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "vectors": [
+    {
+      "topic": "inacap/ti3042/piscicultura_riffo_ruiz/comandos",
+      "envelope": {
+        "payload": "{\"id\":\"test-1\",\"cmd\":\"FEED\",\"boot_session\":\"1234567890ABCDEF\",\"counter\":1796000000000}",
+        "mac": "a90bf60e6a434131bfb7d79fde17aa1de6f37f8ade5a6a9be29b1f165ad07fad"
+      }
+    },
+    {
+      "topic": "inacap/ti3042/piscicultura_riffo_ruiz/sync/ack",
+      "envelope": {
+        "payload": "{\"reading_id\":\"test-reading\",\"seq\":1}",
+        "mac": "157bffec6552c2d6c9659f5672870ff925ab1a85d33d53a4917b675a96ff793f"
+      }
+    },
+    {
+      "topic": "inacap/ti3042/piscicultura_riffo_ruiz/telemetria",
+      "envelope": {
+        "payload": "{\"temperatura\":22,\"historica\":false,\"boot_session\":\"1234567890ABCDEF\"}",
+        "mac": "af3740e732ef1b20ba064a1115581cb48482946f988f65a4881e0a98d87dc3c3"
+      }
+    }
+  ]
+}

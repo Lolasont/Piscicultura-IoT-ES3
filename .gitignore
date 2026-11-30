@@ -47,3 +47,12 @@ captures/
 # Caches de sistema operativo
 .DS_Store
 Thumbs.db
+
+# Arduino y artefactos locales
+.pio/
+.vscode/
+*.elf
+*.bin
+*.hex
+.aistudio/
+ES3_kit.zip
