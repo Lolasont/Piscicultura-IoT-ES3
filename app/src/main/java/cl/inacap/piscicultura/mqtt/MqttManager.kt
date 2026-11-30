@@ -34,8 +34,11 @@ import org.eclipse.paho.client.mqttv3.IMqttToken
 import org.eclipse.paho.client.mqttv3.MqttAsyncClient
 import org.eclipse.paho.client.mqttv3.MqttCallback
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
+import org.eclipse.paho.client.mqttv3.MqttException
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
+import java.security.GeneralSecurityException
+import java.security.cert.CertificateException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.HttpsURLConnection
@@ -209,12 +212,15 @@ class MqttManager(
         client = null
 
         val activeConfig = config
-        val uri = try {
-            activeConfig.brokerUri()
+        val normalizedHost: String
+        val uri: String
+        try {
+            normalizedHost = activeConfig.normalizedHost()
+            uri = activeConfig.brokerUri()
         } catch (e: Exception) {
-            _connectionState.value = BrokerConnectionState.Error(
-                e.message ?: "Configuración TLS inválida"
-            )
+            val detail = describeConnectionFailure(e)
+            Log.e(TAG, "Configuración TLS/URI inválida: $detail", e)
+            _connectionState.value = BrokerConnectionState.Error(detail)
             return
         }
 
@@ -223,28 +229,56 @@ class MqttManager(
             val mqttClient = MqttAsyncClient(uri, clientId, MemoryPersistence())
             client = mqttClient
 
+            val resolvedSocketFactory = activeConfig.tlsSocketFactoryProvider?.invoke()
+                ?: TlsSupport.createSystemVerifiedSocketFactory(normalizedHost)
+            val defaultHostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+
             val options = MqttConnectOptions().apply {
                 isCleanSession = true
                 connectionTimeout = activeConfig.connectionTimeoutSeconds
                 keepAliveInterval = activeConfig.keepAliveIntervalSeconds
                 // Reconexión propia con backoff 1,2,4,8,16,30s; nunca retrocede a TCP 1883.
                 isAutomaticReconnect = false
-                socketFactory = activeConfig.tlsSocketFactoryProvider?.invoke()
-                    ?: TlsSupport.createSystemVerifiedSocketFactory()
-                isHttpsHostnameVerificationEnabled = true
-                sslHostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+                socketFactory = resolvedSocketFactory
+                // En Paho 1.2.5, isHttpsHostnameVerificationEnabled=true sobrescribe SSLParameters y borra SNIHostName.
+                // Al usar false + sslHostnameVerifier, Paho conserva SNIHostName durante el handshake TLS y luego
+                // verifica estrictamente el hostname con HttpsURLConnection.getDefaultHostnameVerifier() antes de CONNECT.
+                isHttpsHostnameVerificationEnabled = false
+                sslHostnameVerifier = defaultHostnameVerifier
             }
 
+            var hasBrokerAuth = false
             activeConfig.deviceAuthProvider?.getDeviceCredentials()?.let { creds ->
-                creds.username?.let { options.userName = it }
-                creds.tokenOrPassword?.let { options.password = it.toCharArray() }
+                val cleanUser = creds.username?.trim()?.takeIf { it.isNotEmpty() }
+                val cleanPass = creds.tokenOrPassword?.takeIf { it.isNotBlank() }
+                if (cleanUser != null) {
+                    options.userName = cleanUser
+                    hasBrokerAuth = true
+                }
+                if (cleanPass != null) {
+                    options.password = cleanPass.toCharArray()
+                    hasBrokerAuth = true
+                }
             }
+
+            val hasHmacKey = !activeConfig.hmacKeyProvider?.invoke().isNullOrBlank()
+            Log.i(
+                TAG,
+                "Iniciando conexión MQTT TLS: uri=$uri, clientId=$clientId, host=$normalizedHost, " +
+                    "port=${activeConfig.port}, cleanSession=${options.isCleanSession}, " +
+                    "timeoutSec=${options.connectionTimeout}, keepAliveSec=${options.keepAliveInterval}, " +
+                    "authConfigured=$hasBrokerAuth, hmacConfigured=$hasHmacKey, " +
+                    "socketFactory=${resolvedSocketFactory.javaClass.simpleName}, " +
+                    "hostnameVerifier=${defaultHostnameVerifier.javaClass.simpleName}"
+            )
 
             mqttClient.setCallback(object : MqttCallback {
                 override fun connectionLost(cause: Throwable?) {
-                    Log.w(TAG, "Conexión TLS MQTT perdida", cause)
+                    val detail = describeConnectionFailure(cause)
+                    val chain = formatExceptionChain(cause)
+                    Log.w(TAG, "Conexión TLS MQTT perdida [uri=$uri, detail=$detail, chain=$chain]", cause)
                     if (!manualDisconnect.get()) {
-                        scheduleReconnect(describeConnectionFailure(cause))
+                        scheduleReconnect(detail)
                     } else {
                         _connectionState.value = BrokerConnectionState.Disconnected
                     }
@@ -267,7 +301,7 @@ class MqttManager(
 
             mqttClient.connect(options, null, object : IMqttActionListener {
                 override fun onSuccess(asyncActionToken: IMqttToken?) {
-                    Log.i(TAG, "Conectado por TLS a $uri")
+                    Log.i(TAG, "Conectado por TLS a $uri (clientId=$clientId)")
                     reconnectAttempt.set(0)
                     reconnectJob?.cancel()
                     reconnectJob = null
@@ -277,7 +311,8 @@ class MqttManager(
 
                 override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
                     val msg = describeConnectionFailure(exception)
-                    Log.e(TAG, "Fallo de conexión TLS MQTT: $msg", exception)
+                    val chain = formatExceptionChain(exception)
+                    Log.e(TAG, "Fallo de conexión TLS MQTT [uri=$uri, detail=$msg, chain=$chain]", exception)
                     if (!manualDisconnect.get()) {
                         scheduleReconnect(msg)
                     } else {
@@ -287,7 +322,8 @@ class MqttManager(
             })
         } catch (e: Exception) {
             val msg = describeConnectionFailure(e)
-            Log.e(TAG, msg, e)
+            val chain = formatExceptionChain(e)
+            Log.e(TAG, "Excepción al iniciar conexión TLS MQTT [uri=$uri, detail=$msg, chain=$chain]", e)
             if (!manualDisconnect.get()) {
                 scheduleReconnect(msg)
             } else {
@@ -296,14 +332,54 @@ class MqttManager(
         }
     }
 
-    private fun describeConnectionFailure(error: Throwable?): String {
+    internal fun describeConnectionFailure(error: Throwable?): String {
         if (error == null) return "No se pudo conectar por TLS al servidor MQTT"
-        val isTls = generateSequence(error) { it.cause }.any { it is SSLException }
+
+        val chain = collectCauseChain(error)
+        val mqttEx = chain.filterIsInstance<MqttException>().firstOrNull()
+        val isTls = chain.any {
+            it is SSLException ||
+                it is CertificateException ||
+                it is GeneralSecurityException
+        } || mqttEx?.reasonCode == MqttException.REASON_CODE_SSL_CONFIG_ERROR.toInt()
+
+        val chainText = formatExceptionChain(error)
+        val reasonTag = mqttEx?.let { " [reasonCode=${it.reasonCode}]" }.orEmpty()
+
         return if (isTls) {
-            "Error TLS/certificado al conectar (sin retroceso a 1883): ${error.message ?: "handshake fallido"}"
+            "Error TLS/certificado al conectar (sin retroceso a 1883)$reasonTag: $chainText"
         } else {
-            error.message ?: "No se pudo conectar al servidor MQTT"
+            "Error de conexión MQTT$reasonTag: $chainText"
         }
+    }
+
+    internal fun formatExceptionChain(error: Throwable?): String {
+        if (error == null) return "causa desconocida"
+        return collectCauseChain(error).joinToString(" -> ") { throwable ->
+            val simpleName = throwable.javaClass.simpleName.ifBlank { throwable.javaClass.name }
+            val reasonPart = if (throwable is MqttException) {
+                "(reasonCode=${throwable.reasonCode})"
+            } else {
+                ""
+            }
+            val msgPart = throwable.message?.trim()?.takeIf { it.isNotEmpty() }
+            if (msgPart != null) {
+                "$simpleName$reasonPart: $msgPart"
+            } else {
+                "$simpleName$reasonPart"
+            }
+        }
+    }
+
+    private fun collectCauseChain(error: Throwable): List<Throwable> {
+        val result = ArrayList<Throwable>(6)
+        val seen = HashSet<Throwable>(6)
+        var current: Throwable? = error
+        while (current != null && seen.add(current) && result.size < 8) {
+            result.add(current)
+            current = current.cause
+        }
+        return result
     }
 
     private fun subscribeToTopics(mqttClient: MqttAsyncClient) {

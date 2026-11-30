@@ -12,6 +12,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.example.R
 import com.example.databinding.ActivityHistorialBinding
 import kotlinx.coroutines.launch
@@ -21,6 +22,10 @@ class HistorialActivity : AppCompatActivity() {
     private lateinit var binding: ActivityHistorialBinding
     private val viewModel: HistorialViewModel by viewModels()
     private val adapter = TelemetryHistoryAdapter()
+    private lateinit var layoutManager: LinearLayoutManager
+
+    private var lastSubmittedFilter: HistorialViewModel.FilterMode? = null
+    private var isUserDraggingOrSettling = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -29,8 +34,15 @@ class HistorialActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         applySystemBarInsets()
-        binding.rvTelemetryHistory.layoutManager = LinearLayoutManager(this)
+        layoutManager = LinearLayoutManager(this)
+        binding.rvTelemetryHistory.layoutManager = layoutManager
         binding.rvTelemetryHistory.adapter = adapter
+        binding.rvTelemetryHistory.itemAnimator = null
+        binding.rvTelemetryHistory.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                isUserDraggingOrSettling = newState != RecyclerView.SCROLL_STATE_IDLE
+            }
+        })
 
         setupListeners()
         observeState()
@@ -73,11 +85,29 @@ class HistorialActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.uiState.collect { state ->
-                    adapter.submitList(state.readings)
+                    val filterChanged = lastSubmittedFilter != null && lastSubmittedFilter != state.filterMode
+                    lastSubmittedFilter = state.filterMode
+
+                    val previousList = adapter.currentList
+                    val wasEmpty = previousList.isEmpty()
+                    val previousTopId = previousList.firstOrNull()?.readingId
+                    val newTopId = state.readings.firstOrNull()?.readingId
+                    val topItemChanged = previousTopId != newTopId
+                    val wasAtTop = isRecyclerViewAtTop()
+
+                    val shouldScrollToTop = state.readings.isNotEmpty() &&
+                        (filterChanged || wasEmpty || (topItemChanged && wasAtTop && !isUserDraggingOrSettling))
+
                     binding.tvHistorialEmpty.visibility =
                         if (state.readings.isEmpty()) View.VISIBLE else View.GONE
                     binding.rvTelemetryHistory.visibility =
                         if (state.readings.isEmpty()) View.GONE else View.VISIBLE
+
+                    adapter.submitList(state.readings) {
+                        if (!isDestroyed && !isFinishing && shouldScrollToTop && !isUserDraggingOrSettling) {
+                            layoutManager.scrollToPositionWithOffset(0, 0)
+                        }
+                    }
 
                     binding.tvHistorialSyncCounts.text = getString(
                         R.string.estacion_local_counts,
@@ -100,5 +130,15 @@ class HistorialActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun isRecyclerViewAtTop(): Boolean {
+        if (adapter.itemCount == 0) return true
+        if (!binding.rvTelemetryHistory.canScrollVertically(-1)) return true
+        val firstVisible = layoutManager.findFirstVisibleItemPosition()
+        if (firstVisible == RecyclerView.NO_POSITION) return true
+        if (firstVisible > 0) return false
+        val firstView = layoutManager.findViewByPosition(0) ?: return true
+        return firstView.top >= binding.rvTelemetryHistory.paddingTop - 2
     }
 }

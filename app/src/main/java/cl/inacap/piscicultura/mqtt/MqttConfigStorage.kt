@@ -76,7 +76,7 @@ class MqttConfigStorage(context: Context) {
             port = settings.port,
             useTls = true,
             namespace = settings.namespace,
-            tlsSocketFactoryProvider = { TlsSupport.createSystemVerifiedSocketFactory() },
+            tlsSocketFactoryProvider = { TlsSupport.createSystemVerifiedSocketFactory(settings.host) },
             deviceAuthProvider = authProvider,
             hmacKeyProvider = hmacKeyProvider
         )

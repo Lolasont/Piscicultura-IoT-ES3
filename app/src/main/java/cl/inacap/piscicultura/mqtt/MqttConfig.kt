@@ -20,9 +20,7 @@ data class MqttConfig(
     val esp32OfflineTimeoutMs: Long = 10_000L,
     val controlTimestampMaxSkewMs: Long = 60_000L,
     val commandTimeoutMs: Long = 8_000L,
-    val tlsSocketFactoryProvider: (() -> SSLSocketFactory?)? = {
-        TlsSupport.createSystemVerifiedSocketFactory()
-    },
+    val tlsSocketFactoryProvider: (() -> SSLSocketFactory?)? = null,
     val deviceAuthProvider: DeviceAuthProvider? = null,
     val hmacKeyProvider: (() -> String?)? = null
 ) {
@@ -32,11 +30,29 @@ data class MqttConfig(
     val topicComandos: String get() = "$namespace/comandos"
     val topicSyncAck: String get() = "$namespace/sync/ack"
 
+    fun normalizedHost(): String {
+        val trimmed = host.trim()
+        require(!trimmed.startsWith("tcp://", ignoreCase = true)) {
+            "TLS es obligatorio; no se permite conexión sin cifrado (tcp://)."
+        }
+        val clean = trimmed
+            .removePrefix("ssl://")
+            .removePrefix("SSL://")
+            .removePrefix("tls://")
+            .removePrefix("TLS://")
+            .trim()
+            .trimEnd('/')
+        require(clean.isNotEmpty() && !clean.contains("://")) {
+            "Host MQTT inválido para TLS."
+        }
+        return clean
+    }
+
     fun brokerUri(): String {
-        require(useTls && port != LEGACY_INSECURE_PORT) {
+        require(useTls && port in 1..65535 && port != LEGACY_INSECURE_PORT) {
             "TLS es obligatorio; no se permite conexión sin cifrado o puerto 1883."
         }
-        return "ssl://$host:$port"
+        return "ssl://${normalizedHost()}:$port"
     }
 
     companion object {

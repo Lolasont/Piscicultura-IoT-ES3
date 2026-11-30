@@ -268,9 +268,22 @@ class SecurityAndHmacRobolectricTest {
     }
 
     @Test
-    fun `tls socket factory uses system trust store and rejects 1883 downgrade in config`() {
-        val factory = TlsSupport.createSystemVerifiedSocketFactory()
+    fun `tls socket factory supports zero-arg createSocket with SNI and HTTPS verification and rejects 1883 downgrade`() {
+        val factory = TlsSupport.createSystemVerifiedSocketFactory("broker.hivemq.com")
         assertNotNull(factory)
+
+        val unconnectedSocket = factory.createSocket()
+        assertTrue(unconnectedSocket is javax.net.ssl.SSLSocket)
+        val sslSocket = unconnectedSocket as javax.net.ssl.SSLSocket
+        assertEquals("HTTPS", sslSocket.sslParameters.endpointIdentificationAlgorithm)
+        val sniNames = sslSocket.sslParameters.serverNames
+        if (sniNames != null) {
+            assertTrue(sniNames.any { it is javax.net.ssl.SNIHostName && it.asciiName == "broker.hivemq.com" })
+        }
+        sslSocket.close()
+
+        val normalizedCfg = MqttConfig(host = " ssl://broker.hivemq.com ", port = 8883, useTls = true)
+        assertEquals("ssl://broker.hivemq.com:8883", normalizedCfg.brokerUri())
 
         val invalidCfg = MqttConfig(port = 1883, useTls = false)
         var threw = false
@@ -280,5 +293,32 @@ class SecurityAndHmacRobolectricTest {
             threw = true
         }
         assertTrue(threw)
+    }
+
+    @Test
+    fun `mqtt manager describeConnectionFailure exposes reasonCode and nested causes instead of plain MqttException`() {
+        val manager = MqttManager(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            config = MqttConfig(hmacKeyProvider = { testHmacKeyAscii })
+        )
+
+        val nestedTls = org.eclipse.paho.client.mqttv3.MqttException(
+            javax.net.ssl.SSLHandshakeException("Chain validation failed").apply {
+                initCause(java.security.cert.CertPathValidatorException("Trust anchor not found"))
+            }
+        )
+        val tlsDesc = manager.describeConnectionFailure(nestedTls)
+        assertTrue(tlsDesc.contains("reasonCode=0"))
+        assertTrue(tlsDesc.contains("SSLHandshakeException"))
+        assertTrue(tlsDesc.contains("CertPathValidatorException"))
+        assertTrue(tlsDesc.contains("1883"))
+
+        val nestedNet = org.eclipse.paho.client.mqttv3.MqttException(
+            org.eclipse.paho.client.mqttv3.MqttException.REASON_CODE_SERVER_CONNECT_ERROR.toInt(),
+            java.net.UnknownHostException("broker.hivemq.com")
+        )
+        val netDesc = manager.describeConnectionFailure(nestedNet)
+        assertTrue(netDesc.contains("reasonCode=32103"))
+        assertTrue(netDesc.contains("UnknownHostException"))
     }
 }
