@@ -2,6 +2,7 @@ package cl.inacap.piscicultura.mqtt
 
 import android.util.Log
 import cl.inacap.piscicultura.domain.Protocol
+import cl.inacap.piscicultura.security.HmacCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -13,8 +14,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
@@ -24,7 +28,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.coroutines.resume
 import org.eclipse.paho.client.mqttv3.IMqttActionListener
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
 import org.eclipse.paho.client.mqttv3.IMqttToken
@@ -35,13 +38,17 @@ import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLException
+import kotlin.coroutines.resume
 
 /**
- * Gestor MQTT asíncrono basado en Coroutines, StateFlow y Eclipse Paho.
- * - Ejecuta conexiones, suscripciones, publicaciones y reconexiones fuera del hilo principal (Dispatchers.IO).
- * - Namespace: inacap/ti3042/piscicultura_riffo_ruiz (/telemetria, /respuestas, /estado, /comandos).
+ * Gestor MQTT asíncrono basado en Coroutines, StateFlow y Eclipse Paho sobre TLS estricto (8883).
+ * - Usa Trust Store del sistema y verificación de hostname HTTPS, sin retroceso a TCP 1883.
+ * - Firma y verifica HMAC-SHA256 en /comandos, /sync/ack, /telemetria y /respuestas antes de procesar.
+ * - Descarta mensajes con firma faltante, inválida o sobre malformado antes de tocar Room o la UI.
+ * - /estado sigue siendo LWT texto plano sin firma (señal puramente orientativa).
  * - Reconexión automática con espera exponencial: 1, 2, 4, 8, 16 y máximo 30 segundos.
- * - Preparado para TLS y autenticación de dispositivo mediante MqttConfig y DeviceAuthProvider.
  */
 class MqttManager(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
@@ -51,9 +58,19 @@ class MqttManager(
         object Disconnected : BrokerConnectionState()
         object Connecting : BrokerConnectionState()
         object Connected : BrokerConnectionState()
-        data class Reconnecting(val attempt: Int, val delaySeconds: Long) : BrokerConnectionState()
+        data class Reconnecting(
+            val attempt: Int,
+            val delaySeconds: Long,
+            val lastError: String? = null
+        ) : BrokerConnectionState()
         data class Error(val reason: String) : BrokerConnectionState()
     }
+
+    data class SecurityRejectionEvent(
+        val topic: String,
+        val reason: HmacCrypto.RejectReason,
+        val occurredAtMillis: Long
+    )
 
     private data class RawIncomingMessage(
         val topic: String,
@@ -67,7 +84,7 @@ class MqttManager(
     private val _telemetryState = MutableStateFlow<Protocol.MqttTelemetry?>(null)
     val telemetryState: StateFlow<Protocol.MqttTelemetry?> = _telemetryState.asStateFlow()
 
-    // Canal ilimitado sin pérdida (nunca descarta lecturas históricas durante ráfagas del LittleFS).
+    // Canal ilimitado sin pérdida (nunca descarta lecturas históricas verificadas durante ráfagas).
     private val rawIncomingChannel = Channel<RawIncomingMessage>(Channel.UNLIMITED)
     private val telemetryChannel = Channel<Protocol.MqttTelemetry>(Channel.UNLIMITED)
     val telemetryEvents: Flow<Protocol.MqttTelemetry> = telemetryChannel.receiveAsFlow()
@@ -78,6 +95,9 @@ class MqttManager(
     private val _deviceStatusState = MutableStateFlow<Protocol.MqttDeviceStatus?>(null)
     val deviceStatusState: StateFlow<Protocol.MqttDeviceStatus?> = _deviceStatusState.asStateFlow()
 
+    private val _securityRejectionEvents = MutableSharedFlow<SecurityRejectionEvent>(extraBufferCapacity = 32)
+    val securityRejectionEvents: SharedFlow<SecurityRejectionEvent> = _securityRejectionEvents.asSharedFlow()
+
     private val connectionMutex = Mutex()
     private val manualDisconnect = AtomicBoolean(false)
     private val reconnectAttempt = AtomicInteger(0)
@@ -86,7 +106,6 @@ class MqttManager(
     private var client: MqttAsyncClient? = null
     private var reconnectJob: Job? = null
     private var incomingWorkerJob: Job? = null
-    private val ownsScope: Boolean = false
 
     init {
         startIncomingWorker()
@@ -102,8 +121,7 @@ class MqttManager(
     }
 
     /**
-     * Drena lecturas de telemetría en micro-lotes sin perder ningún mensaje, esperando al primer
-     * elemento y agrupando los siguientes que lleguen dentro de la ventana de ráfaga.
+     * Drena lecturas de telemetría verificadas en micro-lotes sin perder ningún mensaje.
      */
     suspend fun receiveTelemetryBatch(
         maxBatchSize: Int = 40,
@@ -114,7 +132,6 @@ class MqttManager(
         val batch = ArrayList<Protocol.MqttTelemetry>(maxBatchSize.coerceAtLeast(1))
         batch.add(first)
 
-        // Si ya hay más elementos esperando o la primera lectura es histórica, drena en lote.
         val hasMoreImmediately = drainAvailableTelemetry(batch, maxBatchSize)
         if ((hasMoreImmediately || first.isHistorical) && batch.size < maxBatchSize) {
             val deadline = System.currentTimeMillis() + burstWindowMs
@@ -187,88 +204,106 @@ class MqttManager(
             return
         }
 
-            _connectionState.value = BrokerConnectionState.Connecting
-            closeClientSafely(existing)
-            client = null
+        _connectionState.value = BrokerConnectionState.Connecting
+        closeClientSafely(existing)
+        client = null
 
-            val clientId = config.clientIdPrefix + System.currentTimeMillis()
-            try {
-                val mqttClient = MqttAsyncClient(config.brokerUri(), clientId, MemoryPersistence())
-                client = mqttClient
+        val activeConfig = config
+        val uri = try {
+            activeConfig.brokerUri()
+        } catch (e: Exception) {
+            _connectionState.value = BrokerConnectionState.Error(
+                e.message ?: "Configuración TLS inválida"
+            )
+            return
+        }
 
-                val options = MqttConnectOptions().apply {
-                    isCleanSession = true
-                    connectionTimeout = config.connectionTimeoutSeconds
-                    keepAliveInterval = config.keepAliveIntervalSeconds
-                    // Se desactiva la reconexión interna de Paho para controlar exactamente 1,2,4,8,16,30s
-                    isAutomaticReconnect = false
-                }
+        val clientId = activeConfig.clientIdPrefix + System.currentTimeMillis()
+        try {
+            val mqttClient = MqttAsyncClient(uri, clientId, MemoryPersistence())
+            client = mqttClient
 
-                if (config.useTls) {
-                    config.tlsSocketFactoryProvider?.invoke()?.let { factory ->
-                        options.socketFactory = factory
-                    }
-                }
-
-                config.deviceAuthProvider?.getDeviceCredentials()?.let { creds ->
-                    creds.username?.let { options.userName = it }
-                    creds.tokenOrPassword?.let { options.password = it.toCharArray() }
-                }
-
-                mqttClient.setCallback(object : MqttCallback {
-                    override fun connectionLost(cause: Throwable?) {
-                        Log.w(TAG, "Conexión perdida con broker MQTT", cause)
-                        if (!manualDisconnect.get()) {
-                            scheduleReconnect()
-                        } else {
-                            _connectionState.value = BrokerConnectionState.Disconnected
-                        }
-                    }
-
-                    override fun messageArrived(topic: String?, message: MqttMessage?) {
-                        val payload = message?.toString() ?: return
-                        val safeTopic = topic.orEmpty()
-                        rawIncomingChannel.trySend(
-                            RawIncomingMessage(
-                                topic = safeTopic,
-                                payload = payload,
-                                receivedAtMillis = System.currentTimeMillis()
-                            )
-                        )
-                    }
-
-                    override fun deliveryComplete(token: IMqttDeliveryToken?) = Unit
-                })
-
-                mqttClient.connect(options, null, object : IMqttActionListener {
-                    override fun onSuccess(asyncActionToken: IMqttToken?) {
-                        Log.i(TAG, "Conectado a ${config.brokerUri()}")
-                        reconnectAttempt.set(0)
-                        reconnectJob?.cancel()
-                        reconnectJob = null
-                        _connectionState.value = BrokerConnectionState.Connected
-                        subscribeToTopics(mqttClient)
-                    }
-
-                    override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
-                        val msg = exception?.message ?: "No se pudo conectar al broker"
-                        Log.e(TAG, "Fallo de conexión MQTT: $msg", exception)
-                        if (!manualDisconnect.get()) {
-                            scheduleReconnect()
-                        } else {
-                            _connectionState.value = BrokerConnectionState.Error(msg)
-                        }
-                    }
-                })
-            } catch (e: Exception) {
-                val msg = e.message ?: "Error al inicializar cliente MQTT"
-                Log.e(TAG, msg, e)
-                if (!manualDisconnect.get()) {
-                    scheduleReconnect()
-                } else {
-                    _connectionState.value = BrokerConnectionState.Error(msg)
-                }
+            val options = MqttConnectOptions().apply {
+                isCleanSession = true
+                connectionTimeout = activeConfig.connectionTimeoutSeconds
+                keepAliveInterval = activeConfig.keepAliveIntervalSeconds
+                // Reconexión propia con backoff 1,2,4,8,16,30s; nunca retrocede a TCP 1883.
+                isAutomaticReconnect = false
+                socketFactory = activeConfig.tlsSocketFactoryProvider?.invoke()
+                    ?: TlsSupport.createSystemVerifiedSocketFactory()
+                isHttpsHostnameVerificationEnabled = true
+                sslHostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
             }
+
+            activeConfig.deviceAuthProvider?.getDeviceCredentials()?.let { creds ->
+                creds.username?.let { options.userName = it }
+                creds.tokenOrPassword?.let { options.password = it.toCharArray() }
+            }
+
+            mqttClient.setCallback(object : MqttCallback {
+                override fun connectionLost(cause: Throwable?) {
+                    Log.w(TAG, "Conexión TLS MQTT perdida", cause)
+                    if (!manualDisconnect.get()) {
+                        scheduleReconnect(describeConnectionFailure(cause))
+                    } else {
+                        _connectionState.value = BrokerConnectionState.Disconnected
+                    }
+                }
+
+                override fun messageArrived(topic: String?, message: MqttMessage?) {
+                    val payload = message?.toString() ?: return
+                    val safeTopic = topic.orEmpty()
+                    rawIncomingChannel.trySend(
+                        RawIncomingMessage(
+                            topic = safeTopic,
+                            payload = payload,
+                            receivedAtMillis = System.currentTimeMillis()
+                        )
+                    )
+                }
+
+                override fun deliveryComplete(token: IMqttDeliveryToken?) = Unit
+            })
+
+            mqttClient.connect(options, null, object : IMqttActionListener {
+                override fun onSuccess(asyncActionToken: IMqttToken?) {
+                    Log.i(TAG, "Conectado por TLS a $uri")
+                    reconnectAttempt.set(0)
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                    _connectionState.value = BrokerConnectionState.Connected
+                    subscribeToTopics(mqttClient)
+                }
+
+                override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
+                    val msg = describeConnectionFailure(exception)
+                    Log.e(TAG, "Fallo de conexión TLS MQTT: $msg", exception)
+                    if (!manualDisconnect.get()) {
+                        scheduleReconnect(msg)
+                    } else {
+                        _connectionState.value = BrokerConnectionState.Error(msg)
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            val msg = describeConnectionFailure(e)
+            Log.e(TAG, msg, e)
+            if (!manualDisconnect.get()) {
+                scheduleReconnect(msg)
+            } else {
+                _connectionState.value = BrokerConnectionState.Error(msg)
+            }
+        }
+    }
+
+    private fun describeConnectionFailure(error: Throwable?): String {
+        if (error == null) return "No se pudo conectar por TLS al servidor MQTT"
+        val isTls = generateSequence(error) { it.cause }.any { it is SSLException }
+        return if (isTls) {
+            "Error TLS/certificado al conectar (sin retroceso a 1883): ${error.message ?: "handshake fallido"}"
+        } else {
+            error.message ?: "No se pudo conectar al servidor MQTT"
+        }
     }
 
     private fun subscribeToTopics(mqttClient: MqttAsyncClient) {
@@ -297,24 +332,48 @@ class MqttManager(
         }
     }
 
-    private fun handleIncomingMessage(topic: String, payload: String, receivedAtMillis: Long) {
+    internal fun handleIncomingMessage(topic: String, payload: String, receivedAtMillis: Long) {
+        val currentConfig = config
+        val hmacKey = currentConfig.hmacKeyProvider?.invoke()
+
         when (topic) {
-            config.topicTelemetria -> {
-                Protocol.parseMqttTelemetry(payload, nowMs = receivedAtMillis)?.let { telemetry ->
-                    if (Protocol.isNewerTelemetryForPanel(telemetry, _telemetryState.value)) {
-                        _telemetryState.value = telemetry
+            currentConfig.topicTelemetria -> {
+                when (val verified = HmacCrypto.verifyAndUnwrapEnvelope(payload, topic, hmacKey)) {
+                    is HmacCrypto.VerifyResult.Rejected -> {
+                        Log.w(TAG, "Telemetría descartada por HMAC/sobre inválido: ${verified.reason}")
+                        _securityRejectionEvents.tryEmit(
+                            SecurityRejectionEvent(topic, verified.reason, receivedAtMillis)
+                        )
                     }
-                    telemetryChannel.trySend(telemetry)
+                    is HmacCrypto.VerifyResult.Verified -> {
+                        Protocol.parseMqttTelemetry(verified.innerPayload, nowMs = receivedAtMillis)?.let { telemetry ->
+                            if (Protocol.isNewerTelemetryForPanel(telemetry, _telemetryState.value)) {
+                                _telemetryState.value = telemetry
+                            }
+                            telemetryChannel.trySend(telemetry)
+                        }
+                    }
                 }
             }
-            config.topicRespuestas -> {
-                Log.d(TAG, "Respuesta MQTT [$topic]: $payload")
-                Protocol.parseMqttResponse(payload, nowMs = receivedAtMillis)?.let { response ->
-                    _responseState.value = response
+
+            currentConfig.topicRespuestas -> {
+                when (val verified = HmacCrypto.verifyAndUnwrapEnvelope(payload, topic, hmacKey)) {
+                    is HmacCrypto.VerifyResult.Rejected -> {
+                        Log.w(TAG, "Respuesta descartada por HMAC/sobre inválido: ${verified.reason}")
+                        _securityRejectionEvents.tryEmit(
+                            SecurityRejectionEvent(topic, verified.reason, receivedAtMillis)
+                        )
+                    }
+                    is HmacCrypto.VerifyResult.Verified -> {
+                        Protocol.parseMqttResponse(verified.innerPayload, nowMs = receivedAtMillis)?.let { response ->
+                            _responseState.value = response
+                        }
+                    }
                 }
             }
-            config.topicEstado -> {
-                Log.d(TAG, "Estado MQTT [$topic]: $payload")
+
+            currentConfig.topicEstado -> {
+                // /estado permanece texto plano online/offline LWT sin firma (señal orientativa únicamente).
                 Protocol.parseMqttDeviceStatus(payload, nowMs = receivedAtMillis)?.let { status ->
                     _deviceStatusState.value = status
                 }
@@ -322,7 +381,7 @@ class MqttManager(
         }
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(lastError: String? = null) {
         if (manualDisconnect.get()) return
         if (reconnectJob?.isActive == true) return
 
@@ -333,10 +392,11 @@ class MqttManager(
             val delaySeconds = delays[attemptIndex.coerceAtMost(delays.lastIndex)]
             val attemptNumber = attemptIndex + 1
 
-            Log.i(TAG, "Reintento MQTT #$attemptNumber en ${delaySeconds}s...")
+            Log.i(TAG, "Reintento MQTT TLS #$attemptNumber en ${delaySeconds}s...")
             _connectionState.value = BrokerConnectionState.Reconnecting(
                 attempt = attemptNumber,
-                delaySeconds = delaySeconds
+                delaySeconds = delaySeconds,
+                lastError = lastError
             )
 
             delay(delaySeconds * 1000L)
@@ -346,20 +406,48 @@ class MqttManager(
         }
     }
 
-    suspend fun publicarComandoJson(jsonPayload: String): Boolean {
+    internal fun buildSignedCommandEnvelope(innerJsonPayload: String): String? {
+        val currentConfig = config
+        val hmacKey = currentConfig.hmacKeyProvider?.invoke()
+        if (!HmacCrypto.isValidHmacKey(hmacKey)) return null
+        return HmacCrypto.wrapSignedEnvelope(
+            hmacKeyAscii = hmacKey!!,
+            fullTopic = currentConfig.topicComandos,
+            innerJsonPayload = innerJsonPayload
+        )
+    }
+
+    internal fun buildSignedSyncAckEnvelope(readingId: String, seq: Long?): String? {
+        if (readingId.isBlank()) return null
+        val currentConfig = config
+        val hmacKey = currentConfig.hmacKeyProvider?.invoke()
+        if (!HmacCrypto.isValidHmacKey(hmacKey)) return null
+        val innerPayload = Protocol.buildSyncAckPayload(readingId, seq)
+        return HmacCrypto.wrapSignedEnvelope(
+            hmacKeyAscii = hmacKey!!,
+            fullTopic = currentConfig.topicSyncAck,
+            innerJsonPayload = innerPayload
+        )
+    }
+
+    suspend fun publicarComandoJson(innerJsonPayload: String): Boolean {
+        val signedEnvelope = buildSignedCommandEnvelope(innerJsonPayload) ?: run {
+            Log.w(TAG, "No hay clave HMAC válida configurada; comando no publicado.")
+            return false
+        }
         return withContext(Dispatchers.IO) {
             try {
                 val activeClient = client
                 if (activeClient == null || !activeClient.isConnected) {
-                    Log.w(TAG, "No conectado al broker MQTT; comando no enviado: $jsonPayload")
+                    Log.w(TAG, "No conectado al broker MQTT; comando no enviado")
                     return@withContext false
                 }
-                val message = MqttMessage(jsonPayload.toByteArray(Charsets.UTF_8)).apply {
+                val message = MqttMessage(signedEnvelope.toByteArray(Charsets.UTF_8)).apply {
                     qos = 1
                     isRetained = false
                 }
                 activeClient.publish(config.topicComandos, message)
-                Log.i(TAG, "Publicado en ${config.topicComandos}: $jsonPayload")
+                Log.i(TAG, "Comando firmado publicado en ${config.topicComandos}")
                 true
             } catch (e: Exception) {
                 Log.e(TAG, "Error publicando comando en ${config.topicComandos}", e)
@@ -369,8 +457,8 @@ class MqttManager(
     }
 
     /**
-     * Publica confirmaciones de almacenamiento en Room hacia /sync/ack por lotes concurrentes
-     * (QoS 1, Retain desactivado), evitando bloquear la ingesta 5 segundos por mensaje.
+     * Publica confirmaciones firmadas de almacenamiento en Room hacia /sync/ack por lotes concurrentes
+     * (QoS 1, Retain desactivado).
      */
     suspend fun publicarSyncAckBatch(
         items: List<Pair<String, Long?>>,
@@ -395,18 +483,18 @@ class MqttManager(
     }
 
     /**
-     * Publica confirmación de almacenamiento en Room hacia /sync/ack con QoS 1 y Retain desactivado.
+     * Publica confirmación firmada HMAC hacia /sync/ack con QoS 1 y Retain desactivado,
+     * únicamente tras confirmar almacenamiento en Room.
      */
     suspend fun publicarSyncAck(readingId: String, seq: Long?): Boolean {
-        if (readingId.isBlank()) return false
-        val payload = Protocol.buildSyncAckPayload(readingId, seq)
+        val signedEnvelope = buildSignedSyncAckEnvelope(readingId, seq) ?: return false
         return withContext(Dispatchers.IO) {
             try {
                 val activeClient = client
                 if (activeClient == null || !activeClient.isConnected) {
                     return@withContext false
                 }
-                val message = MqttMessage(payload.toByteArray(Charsets.UTF_8)).apply {
+                val message = MqttMessage(signedEnvelope.toByteArray(Charsets.UTF_8)).apply {
                     qos = 1
                     isRetained = false
                 }
@@ -454,9 +542,6 @@ class MqttManager(
         incomingWorkerJob = null
         rawIncomingChannel.close()
         telemetryChannel.close()
-        if (ownsScope) {
-            scope.cancel()
-        }
     }
 
     private fun closeClientSafely(target: MqttAsyncClient?) {

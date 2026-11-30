@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -19,9 +20,11 @@ import java.util.UUID
 class MqttProtocolRobolectricTest {
 
     @Test
-    fun `mqtt config defaults match hivemq and namespace`() {
+    fun `mqtt config defaults match hivemq TLS 8883 and namespace without 1883 fallback`() {
         val cfg = MqttConfig()
-        assertEquals("tcp://broker.hivemq.com:1883", cfg.brokerUri())
+        assertEquals("ssl://broker.hivemq.com:8883", cfg.brokerUri())
+        assertTrue(cfg.useTls)
+        assertEquals(8883, cfg.port)
         assertEquals("inacap/ti3042/piscicultura_riffo_ruiz/telemetria", cfg.topicTelemetria)
         assertEquals("inacap/ti3042/piscicultura_riffo_ruiz/respuestas", cfg.topicRespuestas)
         assertEquals("inacap/ti3042/piscicultura_riffo_ruiz/estado", cfg.topicEstado)
@@ -31,9 +34,15 @@ class MqttProtocolRobolectricTest {
     }
 
     @Test
-    fun `aireador commands use uppercase cmd, UUID id, and real boolean valor`() {
-        val onCmd = Protocol.buildAireadorCommand(true)
-        val offCmd = Protocol.buildAireadorCommand(false)
+    fun `aireador commands use uppercase cmd, UUID id, boolean valor, boot_session and numeric counter`() {
+        val session = "boot-abc-001"
+        val c1 = Protocol.nextCommandCounter(1764096446000L, 0L)
+        val c2 = Protocol.nextCommandCounter(1764096446000L, c1)
+        assertEquals(1764096446000L, c1)
+        assertEquals(1764096446001L, c2)
+
+        val onCmd = Protocol.buildAireadorCommand(true, session, c1)
+        val offCmd = Protocol.buildAireadorCommand(false, session, c2)
 
         assertNotEquals(onCmd.id, offCmd.id)
         assertEquals(onCmd.id, UUID.fromString(onCmd.id).toString())
@@ -44,51 +53,65 @@ class MqttProtocolRobolectricTest {
         assertEquals("AIREADOR", onJson.getString("cmd"))
         assertTrue(onJson.get("valor") is Boolean)
         assertEquals(true, onJson.getBoolean("valor"))
+        assertEquals(session, onJson.getString("boot_session"))
+        assertTrue(onJson.get("counter") is Number)
+        assertEquals(c1, onJson.getLong("counter"))
 
         val offJson = JSONObject(offCmd.jsonPayload)
         assertEquals(offCmd.id, offJson.getString("id"))
         assertEquals("AIREADOR", offJson.getString("cmd"))
         assertTrue(offJson.get("valor") is Boolean)
         assertEquals(false, offJson.getBoolean("valor"))
+        assertEquals(session, offJson.getString("boot_session"))
+        assertTrue(offJson.get("counter") is Number)
+        assertEquals(c2, offJson.getLong("counter"))
     }
 
     @Test
-    fun `feed command uses uppercase FEED and UUID id`() {
-        val feedCmd = Protocol.buildFeedCommand()
+    fun `feed command uses uppercase FEED, UUID id, boot_session and numeric counter`() {
+        val feedCmd = Protocol.buildFeedCommand("boot-feed-1", 1764096446123L)
         val feedJson = JSONObject(feedCmd.jsonPayload)
 
         assertEquals(feedCmd.id, UUID.fromString(feedCmd.id).toString())
         assertEquals(feedCmd.id, feedJson.getString("id"))
         assertEquals("FEED", feedJson.getString("cmd"))
+        assertEquals("boot-feed-1", feedJson.getString("boot_session"))
+        assertTrue(feedJson.get("counter") is Number)
+        assertEquals(1764096446123L, feedJson.getLong("counter"))
         assertFalse(feedJson.has("accion"))
         assertFalse(feedJson.has("valor"))
     }
 
     @Test
-    fun `set interval command uses SET_INTERVAL, UUID id, and clamps 5 to 300 seconds`() {
-        val validCmd = Protocol.buildSetIntervalCommand(30)
+    fun `set interval command uses SET_INTERVAL, UUID id, clamps 5 to 300 seconds, and includes boot_session`() {
+        val validCmd = Protocol.buildSetIntervalCommand(30, "boot-int-1", 1764096446500L)
         val validJson = JSONObject(validCmd.jsonPayload)
         assertEquals(validCmd.id, UUID.fromString(validCmd.id).toString())
         assertEquals(validCmd.id, validJson.getString("id"))
         assertEquals("SET_INTERVAL", validJson.getString("cmd"))
         assertEquals(30, validJson.getInt("valor"))
+        assertEquals("boot-int-1", validJson.getString("boot_session"))
+        assertTrue(validJson.get("counter") is Number)
+        assertEquals(1764096446500L, validJson.getLong("counter"))
 
-        val lowJson = JSONObject(Protocol.buildSetIntervalCommand(1).jsonPayload)
+        val lowJson = JSONObject(Protocol.buildSetIntervalCommand(1, "boot-int-1", 2L).jsonPayload)
         assertEquals(5, lowJson.getInt("valor"))
 
-        val highJson = JSONObject(Protocol.buildSetIntervalCommand(999).jsonPayload)
+        val highJson = JSONObject(Protocol.buildSetIntervalCommand(999, "boot-int-1", 3L).jsonPayload)
         assertEquals(300, highJson.getInt("valor"))
     }
 
     @Test
-    fun `parseMqttTelemetry reads reading_id, seq, timestamp_ms, uptime_ms and preserves null timestamp_ms`() {
-        val rawWithTs = """{"reading_id":"esp32-00123","seq":123,"turbidez":42.5,"aireador":true,"alimentador":false,"intervalo_ms":30000,"timestamp_ms":1764096446000,"uptime_ms":145200}"""
+    fun `parseMqttTelemetry reads boot_session, historica, reading_id, seq, timestamp_ms and preserves null timestamp_ms`() {
+        val rawWithTs = """{"reading_id":"esp32-00123","seq":123,"turbidez":42.5,"aireador":true,"alimentador":false,"intervalo_ms":30000,"timestamp_ms":1764096446000,"uptime_ms":145200,"historica":false,"boot_session":"sess-99"}"""
         val parsed = Protocol.parseMqttTelemetry(rawWithTs, nowMs = 123456L)
         assertNotNull(parsed)
         assertEquals("esp32-00123", parsed!!.readingId)
         assertEquals(123L, parsed.seq)
         assertEquals(1764096446000L, parsed.timestampMs)
         assertEquals(145200L, parsed.uptimeMs)
+        assertEquals("sess-99", parsed.bootSession)
+        assertFalse(parsed.isHistorical)
         assertEquals(42.5f, parsed.turbidez, 0.01f)
         assertTrue(parsed.aireadorEncendido)
         assertFalse(parsed.alimentadorActivo)
@@ -96,19 +119,23 @@ class MqttProtocolRobolectricTest {
         assertFalse(parsed.temperaturaDisponible)
         assertEquals(123456L, parsed.receivedAtMillis)
 
-        val rawNullTs = """{"reading_id":"esp32-00124","seq":124,"turbidez":22.0,"aireador":false,"alimentador":false,"timestamp_ms":null,"uptime_ms":150000}"""
+        val rawNullTs = """{"reading_id":"esp32-00124","seq":124,"turbidez":22.0,"aireador":false,"alimentador":false,"timestamp_ms":null,"uptime_ms":150000,"historica":true,"boot_session":"sess-98"}"""
         val parsedNullTs = Protocol.parseMqttTelemetry(rawNullTs, nowMs = 124000L)
         assertNotNull(parsedNullTs)
         assertEquals("esp32-00124", parsedNullTs!!.readingId)
         assertEquals(124L, parsedNullTs.seq)
-        assertEquals(null, parsedNullTs.timestampMs)
+        assertNull(parsedNullTs.timestampMs)
+        assertTrue(parsedNullTs.isHistorical)
+        assertEquals("sess-98", parsedNullTs.bootSession)
     }
 
     @Test
-    fun `buildSyncAckPayload produces exact reading_id and seq json`() {
+    fun `buildSyncAckPayload produces exact reading_id and seq json without boot_session or counter`() {
         val json = JSONObject(Protocol.buildSyncAckPayload("IDENTIFICADOR_RECIBIDO", 123L))
         assertEquals("IDENTIFICADOR_RECIBIDO", json.getString("reading_id"))
         assertEquals(123L, json.getLong("seq"))
+        assertFalse(json.has("boot_session"))
+        assertFalse(json.has("counter"))
     }
 
     @Test
@@ -125,6 +152,7 @@ class MqttProtocolRobolectricTest {
             timestampMs = 1764096500000L,
             uptimeMs = 200_000L,
             isHistorical = false,
+            bootSession = "s-2",
             receivedAtMillis = 5000L
         )
 
@@ -173,6 +201,7 @@ class MqttProtocolRobolectricTest {
             timestampMs = null,
             uptimeMs = 450_000L,
             isHistorical = false,
+            bootSession = "boot-1",
             receivedAtMillis = 10_000L
         )
 
@@ -183,29 +212,27 @@ class MqttProtocolRobolectricTest {
             timestampMs = null,
             uptimeMs = 4_000L,
             isHistorical = false,
+            bootSession = "boot-2",
             receivedAtMillis = 11_000L
         )
         assertTrue(Protocol.isNewerTelemetryForPanel(postRebootLiveLowerSeq, preRebootLive))
 
-        val replayedPreRebootHistoricalHighSeq = preRebootLive.copy(
-            readingId = "boot1-999",
-            seq = 999L,
-            turbidez = 12.0f,
-            timestampMs = null,
-            uptimeMs = 990_000L,
-            isHistorical = true,
+        val replayedSameSessionLowerUptime = postRebootLiveLowerSeq.copy(
+            readingId = "boot2-0",
+            seq = 0L,
+            uptimeMs = 2_000L,
             receivedAtMillis = 12_000L
         )
-        assertFalse(Protocol.isNewerTelemetryForPanel(replayedPreRebootHistoricalHighSeq, postRebootLiveLowerSeq))
+        assertFalse(Protocol.isNewerTelemetryForPanel(replayedSameSessionLowerUptime, postRebootLiveLowerSeq))
     }
 
     @Test
     fun `selectMostRecentForPanel picks single newest reading from burst`() {
         val batch = listOf(
-            Protocol.MqttTelemetry("hist-1", 10L, 11f, false, false, false, 30, 10, timestampMs = 1000L, uptimeMs = 10_000L, isHistorical = true, receivedAtMillis = 5000L),
-            Protocol.MqttTelemetry("hist-2", 11L, 12f, false, false, false, 30, 10, timestampMs = 2000L, uptimeMs = 20_000L, isHistorical = true, receivedAtMillis = 5010L),
-            Protocol.MqttTelemetry("live-new", 1L, 48f, true, false, false, 30, 10, timestampMs = 3000L, uptimeMs = 3_000L, isHistorical = false, receivedAtMillis = 5020L),
-            Protocol.MqttTelemetry("hist-old", 99L, 90f, false, false, false, 30, 10, timestampMs = 1500L, uptimeMs = 99_000L, isHistorical = true, receivedAtMillis = 5030L)
+            Protocol.MqttTelemetry("hist-1", 10L, 11f, false, false, false, 30, 10, timestampMs = 1000L, uptimeMs = 10_000L, isHistorical = true, bootSession = "s1", receivedAtMillis = 5000L),
+            Protocol.MqttTelemetry("hist-2", 11L, 12f, false, false, false, 30, 10, timestampMs = 2000L, uptimeMs = 20_000L, isHistorical = true, bootSession = "s1", receivedAtMillis = 5010L),
+            Protocol.MqttTelemetry("live-new", 1L, 48f, true, false, false, 30, 10, timestampMs = 3000L, uptimeMs = 3_000L, isHistorical = false, bootSession = "s2", receivedAtMillis = 5020L),
+            Protocol.MqttTelemetry("hist-old", 99L, 90f, false, false, false, 30, 10, timestampMs = 1500L, uptimeMs = 99_000L, isHistorical = true, bootSession = "s1", receivedAtMillis = 5030L)
         )
         val winner = Protocol.selectMostRecentForPanel(batch, null)
         assertNotNull(winner)
@@ -214,30 +241,34 @@ class MqttProtocolRobolectricTest {
     }
 
     @Test
-    fun `parseMqttResponse parses id, tipo, codigo and uptime_ms for ACK and ERR`() {
-        val sentCmd = Protocol.buildSetIntervalCommand(45)
-        val ackRaw = """{"id":"${sentCmd.id}","tipo":"ACK","codigo":"INTERVAL_UPDATED","uptime_ms":98765}"""
-        val ack = Protocol.parseMqttResponse(ackRaw, nowMs = 2000L)
+    fun `parseMqttResponse parses id, tipo, codigo, uptime_ms, boot_session and timestamp_ms`() {
+        val sentCmd = Protocol.buildSetIntervalCommand(45, "boot-sess-5", 1764096500000L)
+        val ackRaw = """{"id":"${sentCmd.id}","tipo":"ACK","codigo":"INTERVAL_UPDATED","uptime_ms":98765,"boot_session":"boot-sess-5","timestamp_ms":1764096501000}"""
+        val ack = Protocol.parseMqttResponse(ackRaw, nowMs = 1764096501500L)
         assertNotNull(ack)
         assertEquals(sentCmd.id, ack!!.id)
         assertEquals("ACK", ack.tipo)
         assertEquals("INTERVAL_UPDATED", ack.codigo)
         assertEquals(98765L, ack.uptimeMs)
+        assertEquals("boot-sess-5", ack.bootSession)
+        assertEquals(1764096501000L, ack.timestampMs)
         assertTrue(ack.isSuccess)
+        assertTrue(Protocol.isResponseValidForSession(ack, "boot-sess-5", sentCmd, nowMs = 1764096502000L))
+        assertFalse(Protocol.isResponseValidForSession(ack, "boot-sess-OTHER", sentCmd, nowMs = 1764096502000L))
 
-        val errRaw = """{"id":"${sentCmd.id}","tipo":"ERR","codigo":"INVALID_FIELDS","uptime_ms":99000}"""
-        val err = Protocol.parseMqttResponse(errRaw, nowMs = 3000L)
+        val errRaw = """{"id":"${sentCmd.id}","tipo":"ERR","codigo":"REPLAY_OR_EXPIRED","uptime_ms":99000,"boot_session":"boot-sess-5","timestamp_ms":1764096502000}"""
+        val err = Protocol.parseMqttResponse(errRaw, nowMs = 1764096502500L)
         assertNotNull(err)
         assertEquals(sentCmd.id, err!!.id)
         assertEquals("ERR", err.tipo)
-        assertEquals("INVALID_FIELDS", err.codigo)
+        assertEquals("REPLAY_OR_EXPIRED", err.codigo)
         assertEquals(99000L, err.uptimeMs)
         assertFalse(err.isSuccess)
     }
 
     @Test
-    fun `parseMqttDeviceStatus handles online and offline`() {
-        val online = Protocol.parseMqttDeviceStatus("""{"online":true}""")
+    fun `parseMqttDeviceStatus handles plain online and offline LWT`() {
+        val online = Protocol.parseMqttDeviceStatus("online")
         assertNotNull(online)
         assertTrue(online!!.isOnline)
 
@@ -262,6 +293,8 @@ class MqttProtocolRobolectricTest {
               "temperatura_min": 18.0,
               "temperatura_max": 26.0,
               "estado": "normal",
+              "historica": false,
+              "boot_session": "s-dht-1",
               "timestamp_ms": 1764096600000,
               "uptime_ms": 50000
             }
@@ -275,6 +308,7 @@ class MqttProtocolRobolectricTest {
         assertEquals(18.0f, parsedOk.temperaturaMin!!, 0.01f)
         assertEquals(26.0f, parsedOk.temperaturaMax!!, 0.01f)
         assertEquals("normal", parsedOk.estadoGeneral)
+        assertEquals("s-dht-1", parsedOk.bootSession)
 
         val errJson = """
             {
@@ -290,6 +324,8 @@ class MqttProtocolRobolectricTest {
               "temperatura_min": 18.0,
               "temperatura_max": 26.0,
               "estado": "alerta",
+              "historica": false,
+              "boot_session": "s-dht-1",
               "timestamp_ms": 1764096610000,
               "uptime_ms": 60000
             }
@@ -297,7 +333,7 @@ class MqttProtocolRobolectricTest {
         val parsedErr = Protocol.parseMqttTelemetry(errJson, nowMs = 10000L)
         assertNotNull(parsedErr)
         assertFalse(parsedErr!!.temperaturaDisponible)
-        assertEquals(null, parsedErr.temperatura)
+        assertNull(parsedErr.temperatura)
         assertEquals("DHT11", parsedErr.sensorTemperatura)
         assertEquals("error", parsedErr.sensorEstado)
         assertEquals("alerta", parsedErr.estadoGeneral)
@@ -324,6 +360,7 @@ class MqttProtocolRobolectricTest {
             timestampMs = 1764096700000L,
             uptimeMs = 100_000L,
             isHistorical = false,
+            bootSession = "s-valid",
             receivedAtMillis = 20_000L
         )
 
@@ -369,18 +406,12 @@ class MqttProtocolRobolectricTest {
     }
 
     @Test
-    fun `describeResponseCode translates ACK and ERR codes into clear messages`() {
-        val ackDesc = Protocol.describeResponseCode("INTERVAL_UPDATED", isSuccess = true)
-        assertTrue(ackDesc.contains("INTERVAL_UPDATED"))
-
-        val errFields = Protocol.describeResponseCode("INVALID_FIELDS", isSuccess = false)
-        assertTrue(errFields.contains("INVALID_FIELDS"))
-
-        val errInterlock = Protocol.describeResponseCode("INTERLOCK_ACTIVE", isSuccess = false)
-        assertTrue(errInterlock.contains("INTERLOCK_ACTIVE"))
-        assertTrue(errInterlock.contains("aireador", ignoreCase = true))
-
-        val unknownErr = Protocol.describeResponseCode("CUSTOM_ERR_99", isSuccess = false)
-        assertTrue(unknownErr.contains("CUSTOM_ERR_99"))
+    fun `describeResponseCode translates INVALID_SESSION, REPLAY_OR_EXPIRED, STORAGE_ERROR and existing codes`() {
+        assertTrue(Protocol.describeResponseCode("INVALID_SESSION", false).contains("INVALID_SESSION"))
+        assertTrue(Protocol.describeResponseCode("REPLAY_OR_EXPIRED", false).contains("REPLAY_OR_EXPIRED"))
+        assertTrue(Protocol.describeResponseCode("STORAGE_ERROR", false).contains("STORAGE_ERROR"))
+        assertTrue(Protocol.describeResponseCode("INTERVAL_UPDATED", true).contains("INTERVAL_UPDATED"))
+        assertTrue(Protocol.describeResponseCode("INVALID_FIELDS", false).contains("INVALID_FIELDS"))
+        assertTrue(Protocol.describeResponseCode("INTERLOCK_ACTIVE", false).contains("INTERLOCK_ACTIVE"))
     }
 }

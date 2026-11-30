@@ -2,42 +2,53 @@ package cl.inacap.piscicultura.domain
 
 import org.json.JSONObject
 import java.util.UUID
+import kotlin.math.abs
 
 /**
- * Protocolo de comunicación IoT/OT para salmonicultura sobre MQTT con ESP32.
+ * Protocolo de comunicación IoT/OT para salmonicultura sobre MQTT + TLS + HMAC-SHA256 con ESP32.
  *
- * Protocolo MQTT exacto (namespace: inacap/ti3042/piscicultura_riffo_ruiz):
- * - /comandos (App -> ESP32, JSON sin retain):
- *   - Encender aireador: {"id":"UUID","cmd":"AIREADOR","valor":true}
- *   - Apagar aireador:   {"id":"UUID","cmd":"AIREADOR","valor":false}
- *   - Alimentar:         {"id":"UUID","cmd":"FEED"}
- *   - Cambiar intervalo: {"id":"UUID","cmd":"SET_INTERVAL","valor":30}  (5..300 s)
- * - /telemetria (ESP32 -> App, JSON):
- *   - Turbidez, estado del aireador, alimentador e intervalo_ms (convertido a segundos).
- *   - Temperatura ambiental (DHT11 en GPIO 4): temperatura, temperatura_disponible,
- *     sensor_temperatura, sensor_estado ("ok"/"error"), temperatura_min, temperatura_max, estado ("normal"/"alerta").
- * - /respuestas (ESP32 -> App, JSON):
- *   - Campos: id, tipo (ACK/ERR), codigo, uptime_ms.
- * - /estado (ESP32 -> App, JSON o texto):
- *   - Presencia en línea / desconectado del microcontrolador ESP32.
- * - /sync/ack (App -> ESP32, JSON QoS 1 sin retain):
- *   - Campos: reading_id, seq (confirmado tras guardar en Room).
+ * Contratos interiores (envueltos externamente en {"payload":"<JSON>","mac":"<64 hex>"} en
+ * /comandos, /sync/ack, /telemetria y /respuestas):
+ * - /comandos (App -> ESP32, QoS 1 sin retain):
+ *   - AIREADOR:     {"id":"UUID","cmd":"AIREADOR","valor":true|false,"boot_session":"...","counter":1764096446000}
+ *   - FEED:         {"id":"UUID","cmd":"FEED","boot_session":"...","counter":1764096446001}
+ *   - SET_INTERVAL: {"id":"UUID","cmd":"SET_INTERVAL","valor":30,"boot_session":"...","counter":1764096446002}
+ * - /telemetria (ESP32 -> App):
+ *   - Incluye reading_id, seq, turbidez, aireador, alimentador, intervalo_ms, temperatura DHT11,
+ *     historica (boolean), boot_session, timestamp_ms (nullable), uptime_ms.
+ * - /respuestas (ESP32 -> App):
+ *   - Campos: id, tipo (ACK/ERR), codigo, uptime_ms, boot_session, timestamp_ms.
+ * - /estado (ESP32 -> App, texto plano online/offline LWT sin firma; solo señal orientativa).
+ * - /sync/ack (App -> ESP32, QoS 1 sin retain tras guardar en Room):
+ *   - {"reading_id":"...","seq":123}
  */
 object Protocol {
 
-    const val MAX_PAYLOAD_SIZE = 2048
+    const val MAX_PAYLOAD_SIZE = 4096
     const val MIN_FEED_INTERVAL_SEC = 5
     const val MAX_FEED_INTERVAL_SEC = 300
     const val DEFAULT_TEMP_MIN_C = 18.0f
     const val DEFAULT_TEMP_MAX_C = 26.0f
+    const val CONTROL_TIMESTAMP_MAX_SKEW_MS = 60_000L
+    const val RESPONSE_TIMESTAMP_MAX_SKEW_MS = 120_000L
     const val VAL_ON = "ON"
     const val VAL_OFF = "OFF"
+
+    enum class ControlTelemetryValidation {
+        VALID_FRESH,
+        HISTORICAL_IGNORED,
+        MISSING_BOOT_SESSION,
+        MISSING_TIMESTAMP,
+        TIMESTAMP_TOO_OLD_OR_SKEWED
+    }
 
     // --- Modelos MQTT ---
 
     data class MqttOutgoingCommand(
         val id: String,
         val cmd: String,
+        val bootSession: String,
+        val counter: Long,
         val jsonPayload: String,
         val description: String,
         val sentAtMillis: Long = System.currentTimeMillis()
@@ -62,6 +73,7 @@ object Protocol {
         val timestampMs: Long? = null,
         val uptimeMs: Long? = null,
         val isHistorical: Boolean = false,
+        val bootSession: String? = null,
         val receivedAtMillis: Long = System.currentTimeMillis()
     )
 
@@ -70,6 +82,8 @@ object Protocol {
         val tipo: String,
         val codigo: String,
         val uptimeMs: Long?,
+        val bootSession: String? = null,
+        val timestampMs: Long? = null,
         val isSuccess: Boolean,
         val message: String,
         val receivedAtMillis: Long = System.currentTimeMillis()
@@ -81,48 +95,81 @@ object Protocol {
         val receivedAtMillis: Long = System.currentTimeMillis()
     )
 
-    // --- Construcción de órdenes JSON exactas para /comandos y /sync/ack ---
+    // --- Generación monotónica de contador y construcción de órdenes ---
 
-    fun buildAireadorCommand(encender: Boolean): MqttOutgoingCommand {
+    fun nextCommandCounter(
+        nowMs: Long = System.currentTimeMillis(),
+        lastCounter: Long = 0L
+    ): Long {
+        return maxOf(nowMs, lastCounter + 1L)
+    }
+
+    fun buildAireadorCommand(
+        encender: Boolean,
+        bootSession: String,
+        counter: Long
+    ): MqttOutgoingCommand {
+        require(bootSession.isNotBlank()) { "boot_session requerido para comandos." }
         val id = UUID.randomUUID().toString()
         val payload = JSONObject().apply {
             put("id", id)
             put("cmd", "AIREADOR")
             put("valor", encender)
+            put("boot_session", bootSession)
+            put("counter", counter)
         }.toString()
         return MqttOutgoingCommand(
             id = id,
             cmd = "AIREADOR",
+            bootSession = bootSession,
+            counter = counter,
             jsonPayload = payload,
             description = if (encender) "Encender aireador" else "Apagar aireador"
         )
     }
 
-    fun buildFeedCommand(): MqttOutgoingCommand {
+    fun buildFeedCommand(
+        bootSession: String,
+        counter: Long
+    ): MqttOutgoingCommand {
+        require(bootSession.isNotBlank()) { "boot_session requerido para comandos." }
         val id = UUID.randomUUID().toString()
         val payload = JSONObject().apply {
             put("id", id)
             put("cmd", "FEED")
+            put("boot_session", bootSession)
+            put("counter", counter)
         }.toString()
         return MqttOutgoingCommand(
             id = id,
             cmd = "FEED",
+            bootSession = bootSession,
+            counter = counter,
             jsonPayload = payload,
             description = "Dar alimento ahora"
         )
     }
 
-    fun buildSetIntervalCommand(intervaloSegundos: Int): MqttOutgoingCommand {
+    fun buildSetIntervalCommand(
+        intervaloSegundos: Int,
+        bootSession: String,
+        counter: Long
+    ): MqttOutgoingCommand {
+        require(bootSession.isNotBlank()) { "boot_session requerido para comandos." }
         val clamped = intervaloSegundos.coerceIn(MIN_FEED_INTERVAL_SEC, MAX_FEED_INTERVAL_SEC)
         val id = UUID.randomUUID().toString()
         val payload = JSONObject().apply {
             put("id", id)
             put("cmd", "SET_INTERVAL")
             put("valor", clamped)
+            put("boot_session", bootSession)
+            put("counter", counter)
         }.toString()
         return MqttOutgoingCommand(
             id = id,
             cmd = "SET_INTERVAL",
+            bootSession = bootSession,
+            counter = counter,
             jsonPayload = payload,
             description = "Cambiar intervalo a $clamped s"
         )
@@ -148,6 +195,12 @@ object Protocol {
             "AIREADOR_OFF", "AERATOR_OFF" -> "Aireador apagado ($normalized)"
             "FEED_OK", "FED", "ALIMENTADO" -> "Alimento dispensado ($normalized)"
             "INTERVAL_UPDATED", "INTERVALO_ACTUALIZADO" -> "Intervalo de alimentación actualizado ($normalized)"
+            "INVALID_SESSION" ->
+                "Sesión del ESP32 cambiada o inválida; esperando telemetría actual ($normalized)"
+            "REPLAY_OR_EXPIRED" ->
+                "Orden rechazada por contador repetido o desfase horario > 60 s con NTP ($normalized)"
+            "STORAGE_ERROR" ->
+                "Error de almacenamiento interno en el controlador ESP32 ($normalized)"
             "INVALID_FIELDS", "INVALID_JSON" -> "Formato o parámetros inválidos ($normalized)"
             "OUT_OF_RANGE", "INVALID_INTERVAL" -> "Valor fuera del rango permitido de 5 a 300 s ($normalized)"
             "INTERLOCK_ACTIVE", "AERATOR_ACTIVE", "FEED_BLOCKED", "POSPUESTO" ->
@@ -162,8 +215,56 @@ object Protocol {
     }
 
     /**
+     * Valida si una telemetría firmada en vivo está habilitada para activar controles y sesión activa.
+     * - Rechaza lecturas históricas.
+     * - Exige boot_session no vacía.
+     * - Exige timestamp_ms válido dentro de ±60 s respecto a la hora actual (NTP).
+     */
+    fun validateTelemetryForControl(
+        telemetry: MqttTelemetry,
+        nowMs: Long = System.currentTimeMillis(),
+        maxSkewMs: Long = CONTROL_TIMESTAMP_MAX_SKEW_MS
+    ): ControlTelemetryValidation {
+        if (telemetry.isHistorical) {
+            return ControlTelemetryValidation.HISTORICAL_IGNORED
+        }
+        if (telemetry.bootSession.isNullOrBlank()) {
+            return ControlTelemetryValidation.MISSING_BOOT_SESSION
+        }
+        val ts = telemetry.timestampMs ?: return ControlTelemetryValidation.MISSING_TIMESTAMP
+        if (abs(nowMs - ts) > maxSkewMs) {
+            return ControlTelemetryValidation.TIMESTAMP_TOO_OLD_OR_SKEWED
+        }
+        return ControlTelemetryValidation.VALID_FRESH
+    }
+
+    /**
+     * Coteja id y sesión de arranque (y frescura de timestamp si viene informado) antes de reflejar
+     * una respuesta ACK/ERR en la interfaz.
+     */
+    fun isResponseValidForSession(
+        response: MqttCommandResponse,
+        activeBootSession: String?,
+        pendingCommand: MqttOutgoingCommand?,
+        nowMs: Long = System.currentTimeMillis(),
+        maxSkewMs: Long = RESPONSE_TIMESTAMP_MAX_SKEW_MS
+    ): Boolean {
+        if (pendingCommand == null) return false
+        if (response.id.isBlank() || response.id != pendingCommand.id) return false
+        val session = activeBootSession?.takeIf { it.isNotBlank() } ?: return false
+        if (response.bootSession.isNullOrBlank() || response.bootSession != session) {
+            return false
+        }
+        val respTs = response.timestampMs
+        if (respTs != null && abs(nowMs - respTs) > maxSkewMs) {
+            return false
+        }
+        return true
+    }
+
+    /**
      * Determina si una lectura entrante debe actualizar los indicadores actuales del panel,
-     * considerando timestamp_ms, estado histórico vs. en vivo y reinicios del ESP32
+     * considerando timestamp_ms, estado histórico vs. en vivo, boot_session y uptime_ms
      * (sin asumir que seq es globalmente creciente entre reinicios).
      */
     fun isNewerTelemetryForPanel(candidate: MqttTelemetry, current: MqttTelemetry?): Boolean {
@@ -183,6 +284,13 @@ object Protocol {
             if (candidate.isHistorical != current.isHistorical) {
                 return !candidate.isHistorical
             }
+            if (!candidate.bootSession.isNullOrBlank() &&
+                candidate.bootSession == current.bootSession &&
+                candidate.uptimeMs != null &&
+                current.uptimeMs != null
+            ) {
+                return candidate.uptimeMs > current.uptimeMs
+            }
             if (candidate.uptimeMs != null && current.uptimeMs != null && candidate.uptimeMs != current.uptimeMs) {
                 return candidate.uptimeMs > current.uptimeMs
             }
@@ -193,49 +301,53 @@ object Protocol {
         if (candidate.isHistorical && !current.isHistorical) {
             return false
         }
-        // Una lectura en vivo reemplaza una lectura histórica o precargada sin timestamp más reciente.
+        // Una lectura en vivo reemplaza una lectura histórica o precargada.
         if (!candidate.isHistorical && current.isHistorical) {
             return true
         }
 
-        // 3. Si una tiene timestamp_ms válido y la otra no (ambas vivas o ambas históricas):
-        // Lecturas antiguas sin timestamp ni metadatos de temperatura no deben pisar una lectura con timestamp válido.
+        // 3. Ambas en vivo cuando al menos una carece de timestamp_ms:
         if (!candidate.isHistorical && !current.isHistorical) {
-            if (current.timestampMs != null && candidate.timestampMs == null &&
-                candidate.temperatura == null && candidate.sensorTemperatura == null && candidate.sensorEstado == null
-            ) {
+            if (current.timestampMs != null && candidate.timestampMs == null) {
                 return false
             }
+            val sameSession = !candidate.bootSession.isNullOrBlank() &&
+                !current.bootSession.isNullOrBlank() &&
+                candidate.bootSession == current.bootSession
             val candUptime = candidate.uptimeMs
             val currUptime = current.uptimeMs
+
+            if (sameSession && candUptime != null && currUptime != null) {
+                // Dentro de una misma sesión de arranque, solo un uptime estrictamente mayor es más reciente.
+                return candUptime > currUptime
+            }
+
+            if (!candidate.bootSession.isNullOrBlank() &&
+                !current.bootSession.isNullOrBlank() &&
+                candidate.bootSession != current.bootSession
+            ) {
+                return candidate.receivedAtMillis >= current.receivedAtMillis
+            }
+
             if (candUptime != null && currUptime != null && candidate.receivedAtMillis >= current.receivedAtMillis) {
-                // Si uptime_ms disminuyó en una lectura en vivo posterior, hubo reinicio del ESP32.
-                if (candUptime < currUptime) {
-                    return true
-                }
-                if (candUptime > currUptime) {
-                    return true
-                }
+                return candUptime != currUptime
             }
             return candidate.receivedAtMillis > current.receivedAtMillis
         }
 
         // 4. Ambas son históricas y al menos una carece de timestamp_ms:
-        // No asumir que seq es globalmente creciente entre reinicios.
         if (candidate.timestampMs != null && current.timestampMs == null) {
             return true
         }
         if (candidate.timestampMs == null && current.timestampMs != null) {
             return false
         }
-        if (candidate.uptimeMs != null && current.uptimeMs != null && candidate.uptimeMs != current.uptimeMs) {
-            // Dentro del mismo arranque (uptime creciente) el mayor uptime es más reciente.
-            if (candidate.seq != null && current.seq != null &&
-                candidate.uptimeMs > current.uptimeMs && candidate.seq >= current.seq
-            ) {
-                return true
-            }
-            return candidate.receivedAtMillis > current.receivedAtMillis
+        if (!candidate.bootSession.isNullOrBlank() &&
+            candidate.bootSession == current.bootSession &&
+            candidate.uptimeMs != null &&
+            current.uptimeMs != null
+        ) {
+            return candidate.uptimeMs > current.uptimeMs
         }
         return candidate.receivedAtMillis > current.receivedAtMillis
     }
@@ -276,7 +388,7 @@ object Protocol {
                 json.has("turbidity") && !json.isNull("turbidity") -> json.optDouble("turbidity", Double.NaN)
                 else -> Double.NaN
             }
-            if (turbidez.isNaN()) return null
+            if (turbidez.isNaN() || turbidez.isInfinite()) return null
 
             val readingId = if (json.has("reading_id") && !json.isNull("reading_id")) {
                 json.optString("reading_id", "").trim().ifBlank { null }
@@ -294,6 +406,12 @@ object Protocol {
             val timestampMs = if (json.has("timestamp_ms") && !json.isNull("timestamp_ms")) {
                 val rawTs = json.optLong("timestamp_ms", -1L)
                 if (rawTs > 0L) rawTs else null
+            } else {
+                null
+            }
+
+            val bootSession = if (json.has("boot_session") && !json.isNull("boot_session")) {
+                json.optString("boot_session", "").trim().ifBlank { null }
             } else {
                 null
             }
@@ -415,6 +533,7 @@ object Protocol {
                 timestampMs = timestampMs,
                 uptimeMs = uptimeMs,
                 isHistorical = isHistorical,
+                bootSession = bootSession,
                 receivedAtMillis = nowMs
             )
         } catch (_: Exception) {
@@ -429,68 +548,63 @@ object Protocol {
         }
 
         return try {
-            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                val json = JSONObject(trimmed)
-                val id = json.optString("id", "").trim()
-                val rawTipo = when {
-                    json.has("tipo") && !json.isNull("tipo") -> json.optString("tipo", "")
-                    json.has("status") && !json.isNull("status") -> json.optString("status", "")
-                    else -> ""
-                }.trim().uppercase()
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+            val json = JSONObject(trimmed)
+            val id = json.optString("id", "").trim()
+            val rawTipo = when {
+                json.has("tipo") && !json.isNull("tipo") -> json.optString("tipo", "")
+                json.has("status") && !json.isNull("status") -> json.optString("status", "")
+                else -> ""
+            }.trim().uppercase()
 
-                val isErr = rawTipo.startsWith("ERR") || rawTipo == "ERROR"
-                val tipo = if (isErr) "ERR" else if (rawTipo.isNotEmpty()) rawTipo else "ACK"
-                val isSuccess = !isErr
+            if (rawTipo.isEmpty()) return null
+            val isErr = rawTipo.startsWith("ERR") || rawTipo == "ERROR"
+            val tipo = if (isErr) "ERR" else rawTipo
+            val isSuccess = !isErr
 
-                val codigo = when {
-                    json.has("codigo") && !json.isNull("codigo") -> json.optString("codigo", "")
-                    json.has("code") && !json.isNull("code") -> json.optString("code", "")
-                    else -> if (isSuccess) "OK" else "UNKNOWN_ERROR"
-                }.trim().ifBlank { if (isSuccess) "OK" else "UNKNOWN_ERROR" }
+            val codigo = when {
+                json.has("codigo") && !json.isNull("codigo") -> json.optString("codigo", "")
+                json.has("code") && !json.isNull("code") -> json.optString("code", "")
+                else -> if (isSuccess) "OK" else "UNKNOWN_ERROR"
+            }.trim().ifBlank { if (isSuccess) "OK" else "UNKNOWN_ERROR" }
 
-                val uptimeMs = if (json.has("uptime_ms") && !json.isNull("uptime_ms")) {
-                    json.optLong("uptime_ms", -1L).takeIf { it >= 0L }
-                } else {
-                    null
-                }
-
-                val extraMsg = json.optString("mensaje", json.optString("msg", "")).trim()
-                val message = if (extraMsg.isNotEmpty()) {
-                    "$codigo ($extraMsg)"
-                } else {
-                    codigo
-                }
-
-                MqttCommandResponse(
-                    id = id,
-                    tipo = tipo,
-                    codigo = codigo,
-                    uptimeMs = uptimeMs,
-                    isSuccess = isSuccess,
-                    message = message,
-                    receivedAtMillis = nowMs
-                )
+            val uptimeMs = if (json.has("uptime_ms") && !json.isNull("uptime_ms")) {
+                json.optLong("uptime_ms", -1L).takeIf { it >= 0L }
             } else {
-                val upper = trimmed.uppercase()
-                val isErr = upper.startsWith("ERR")
-                val tipo = if (isErr) "ERR" else "ACK"
-                val codigo = trimmed
-                    .removePrefix("ACK:")
-                    .removePrefix("ERR:")
-                    .removePrefix("ack:")
-                    .removePrefix("err:")
-                    .trim()
-                    .ifBlank { trimmed }
-                MqttCommandResponse(
-                    id = "",
-                    tipo = tipo,
-                    codigo = codigo,
-                    uptimeMs = null,
-                    isSuccess = !isErr,
-                    message = codigo,
-                    receivedAtMillis = nowMs
-                )
+                null
             }
+
+            val bootSession = if (json.has("boot_session") && !json.isNull("boot_session")) {
+                json.optString("boot_session", "").trim().ifBlank { null }
+            } else {
+                null
+            }
+
+            val timestampMs = if (json.has("timestamp_ms") && !json.isNull("timestamp_ms")) {
+                val rawTs = json.optLong("timestamp_ms", -1L)
+                if (rawTs > 0L) rawTs else null
+            } else {
+                null
+            }
+
+            val extraMsg = json.optString("mensaje", json.optString("msg", "")).trim()
+            val message = if (extraMsg.isNotEmpty()) {
+                "$codigo ($extraMsg)"
+            } else {
+                codigo
+            }
+
+            MqttCommandResponse(
+                id = id,
+                tipo = tipo,
+                codigo = codigo,
+                uptimeMs = uptimeMs,
+                bootSession = bootSession,
+                timestampMs = timestampMs,
+                isSuccess = isSuccess,
+                message = message,
+                receivedAtMillis = nowMs
+            )
         } catch (_: Exception) {
             null
         }

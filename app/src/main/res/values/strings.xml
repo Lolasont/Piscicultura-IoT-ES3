@@ -16,20 +16,23 @@
     <string name="estacion_esp32_label">Estanque (ESP32): %1$s</string>
 
     <string name="estacion_mqtt_status_disconnected">Desconectado</string>
-    <string name="estacion_mqtt_status_connecting">Conectando a %1$s…</string>
-    <string name="estacion_mqtt_status_connected">Conectado (%1$s)</string>
+    <string name="estacion_mqtt_status_connecting">Conectando por TLS a %1$s…</string>
+    <string name="estacion_mqtt_status_connected">Conectado TLS (%1$s)</string>
     <string name="estacion_mqtt_status_reconnecting">Reconectando en %1$d s (intento %2$d)…</string>
-    <string name="estacion_mqtt_esp32_online">ESP32 en línea</string>
-    <string name="estacion_mqtt_esp32_waiting">Esperando señal del ESP32…</string>
-    <string name="estacion_mqtt_esp32_offline">Sin señal (última lectura conservada)</string>
+    <string name="estacion_mqtt_esp32_online">ESP32 verificado en línea</string>
+    <string name="estacion_mqtt_esp32_waiting">Esperando telemetría firmada del ESP32…</string>
+    <string name="estacion_mqtt_esp32_offline">Sin telemetría firmada reciente (última lectura conservada)</string>
+    <string name="estacion_lwt_advisory_suffix">• Señal orientativa (/estado): %1$s</string>
 
     <string name="estacion_banner_ok_title">Todo en orden</string>
     <string name="estacion_banner_ok_desc">Temperatura, turbidez y equipos operando dentro de parámetros normales.</string>
     <string name="estacion_banner_alert_title">Atención requerida</string>
     <string name="estacion_banner_waiting_title">Esperando datos del estanque…</string>
-    <string name="estacion_banner_waiting_desc">Conectando al servidor MQTT para recibir lecturas en tiempo real.</string>
-    <string name="estacion_banner_esp32_offline_title">Estanque sin conexión</string>
-    <string name="estacion_banner_esp32_offline_desc">El controlador ESP32 dejó de transmitir. Se conserva la última lectura recibida.</string>
+    <string name="estacion_banner_waiting_desc">Conectando por TLS al servidor MQTT para recibir telemetría firmada.</string>
+    <string name="estacion_banner_hmac_missing_title">Clave HMAC requerida</string>
+    <string name="estacion_banner_hmac_missing_desc">Ingresa la clave HMAC de 64 caracteres hex en Configuración para verificar datos y controlar equipos.</string>
+    <string name="estacion_banner_esp32_offline_title">Estanque sin telemetría reciente</string>
+    <string name="estacion_banner_esp32_offline_desc">Controles bloqueados hasta recibir telemetría en vivo firmada. Se conserva la última lectura.</string>
 
     <string name="estacion_card_temp_title">Temp. ambiental</string>
     <string name="estacion_temp_unavailable">Sensor no disponible</string>
@@ -46,6 +49,7 @@
 
     <string name="estacion_response_section_title">Confirmación de órdenes</string>
     <string name="estacion_response_none">Sin órdenes confirmadas aún</string>
+    <string name="estacion_response_pending">Esperando confirmación firmada del ESP32…</string>
     <string name="estacion_response_time_prefix">Respondido a las %1$s</string>
     <string name="estacion_response_time_uptime">Respondido a las %1$s • equipo activo hace %2$s</string>
     <string name="estacion_response_correlated">%1$s — %2$s</string>
@@ -103,22 +107,29 @@
 
     <!-- Pantalla Configuración MQTT -->
     <string name="config_title">Configuración MQTT</string>
-    <string name="config_broker_section">Servidor y canal del estanque</string>
-    <string name="config_broker_subtitle">Parámetros centralizados de conexión con el controlador ESP32. Por defecto usa HiveMQ público (1883).</string>
+    <string name="config_broker_section">Servidor TLS y canal del estanque</string>
+    <string name="config_broker_subtitle">Conecta a broker.hivemq.com por TLS (puerto 8883) usando el trust store del sistema y verificación de hostname, sin retroceso a 1883.</string>
     <string name="config_host_hint">Host o dirección del broker</string>
-    <string name="config_port_hint">Puerto TCP / TLS</string>
+    <string name="config_port_hint">Puerto TLS (8883 por defecto)</string>
     <string name="config_namespace_hint">Namespace MQTT</string>
-    <string name="config_tls_switch">Cifrado TLS (puerto 8883)</string>
-    <string name="config_tls_helper">Activa TLS cuando utilices un broker privado compatible con SSL/TLS.</string>
-    <string name="config_auth_section">Credenciales de dispositivo (opcional)</string>
-    <string name="config_auth_helper">Déjalo vacío para HiveMQ público; complétalo si tu broker exige usuario o token.</string>
+    <string name="config_tls_switch">Cifrado TLS obligatorio (puerto 8883)</string>
+    <string name="config_tls_helper">Usa certificados del sistema y validación de hostname. Si TLS falla, la conexión se rechaza sin retroceder a TCP 1883.</string>
+    <string name="config_hmac_section">Clave HMAC-SHA256 del estanque</string>
+    <string name="config_hmac_helper">Ingresa los 64 caracteres hexadecimales ASCII compartidos con tu ESP32. Se almacena cifrada con Android Keystore (o solo en memoria de sesión si Keystore no está disponible).</string>
+    <string name="config_hmac_hint">Clave HMAC (64 caracteres hex ASCII)</string>
+    <string name="config_hmac_status_saved">Estado: clave configurada y cifrada con Android Keystore.</string>
+    <string name="config_hmac_status_session">Estado: clave activa en memoria para esta sesión.</string>
+    <string name="config_hmac_status_missing">Estado: sin clave configurada; la app descartará mensajes firmados.</string>
+    <string name="config_auth_section">Credenciales de broker (opcional)</string>
+    <string name="config_auth_helper">Déjalo vacío para HiveMQ público (sin usuario ni contraseña).</string>
     <string name="config_username_hint">Usuario MQTT (opcional)</string>
     <string name="config_password_hint">Contraseña o token (opcional)</string>
     <string name="config_topics_title">Tópicos activos del protocolo</string>
     <string name="config_btn_save">Guardar y reconectar</string>
     <string name="config_btn_reset">Restablecer valores por defecto</string>
-    <string name="config_reset_done">Configuración restablecida a HiveMQ por defecto</string>
+    <string name="config_reset_done">Configuración restablecida a broker.hivemq.com:8883 (TLS)</string>
     <string name="config_error_host">Ingresa un host válido</string>
-    <string name="config_error_port">Ingresa un puerto entre 1 y 65535</string>
+    <string name="config_error_port">Ingresa un puerto TLS válido (1–65535, distinto de 1883)</string>
     <string name="config_error_namespace">El namespace no puede quedar vacío</string>
+    <string name="config_error_hmac_key">La clave HMAC debe tener exactamente 64 caracteres hexadecimales ASCII (0–9, a–f).</string>
 </resources>

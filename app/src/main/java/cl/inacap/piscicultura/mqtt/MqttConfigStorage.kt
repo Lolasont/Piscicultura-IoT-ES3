@@ -3,19 +3,18 @@ package cl.inacap.piscicultura.mqtt
 import android.content.Context
 import cl.inacap.piscicultura.security.DeviceAuthProvider
 import cl.inacap.piscicultura.security.DeviceCredentials
-import javax.net.ssl.SSLSocketFactory
 
 /**
  * Almacenamiento centralizado de la configuración MQTT del estanque.
- * Mantiene por defecto broker.hivemq.com:1883 y el namespace del firmware funcional,
- * dejando preparada la activación de TLS (8883) y credenciales de dispositivo.
+ * Mantiene por defecto broker.hivemq.com:8883 (TLS obligatorio) y el namespace del firmware,
+ * sin credenciales de broker para HiveMQ público y sin retroceso inseguro a 1883.
  */
 class MqttConfigStorage(context: Context) {
 
     data class StoredMqttSettings(
         val host: String = MqttConfig.DEFAULT_HOST,
-        val port: Int = MqttConfig.DEFAULT_PORT,
-        val useTls: Boolean = false,
+        val port: Int = MqttConfig.DEFAULT_TLS_PORT,
+        val useTls: Boolean = true,
         val namespace: String = MqttConfig.DEFAULT_NAMESPACE,
         val username: String = "",
         val tokenOrPassword: String = ""
@@ -29,11 +28,14 @@ class MqttConfigStorage(context: Context) {
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: MqttConfig.DEFAULT_HOST
-        val useTls = prefs.getBoolean(KEY_USE_TLS, false)
-        val defaultPort = if (useTls) MqttConfig.DEFAULT_TLS_PORT else MqttConfig.DEFAULT_PORT
-        val port = prefs.getInt(KEY_PORT, defaultPort)
-            .takeIf { it in 1..65535 }
-            ?: defaultPort
+
+        val rawPort = prefs.getInt(KEY_PORT, MqttConfig.DEFAULT_TLS_PORT)
+        val safePort = if (rawPort == MqttConfig.LEGACY_INSECURE_PORT || rawPort !in 1..65535) {
+            MqttConfig.DEFAULT_TLS_PORT
+        } else {
+            rawPort
+        }
+
         val namespace = prefs.getString(KEY_NAMESPACE, MqttConfig.DEFAULT_NAMESPACE)
             ?.trim()
             ?.trim('/')
@@ -44,15 +46,15 @@ class MqttConfigStorage(context: Context) {
 
         return StoredMqttSettings(
             host = host,
-            port = port,
-            useTls = useTls,
+            port = safePort,
+            useTls = true,
             namespace = namespace,
             username = username,
             tokenOrPassword = tokenOrPassword
         )
     }
 
-    fun loadConfig(): MqttConfig {
+    fun loadConfig(hmacKeyProvider: (() -> String?)? = null): MqttConfig {
         val settings = loadSettings()
         val authProvider: DeviceAuthProvider? =
             if (settings.username.isNotBlank() || settings.tokenOrPassword.isNotBlank()) {
@@ -69,27 +71,26 @@ class MqttConfigStorage(context: Context) {
                 null
             }
 
-        val tlsProvider: (() -> SSLSocketFactory?)? = if (settings.useTls) {
-            { SSLSocketFactory.getDefault() as? SSLSocketFactory }
-        } else {
-            null
-        }
-
         return MqttConfig(
             host = settings.host,
             port = settings.port,
-            useTls = settings.useTls,
+            useTls = true,
             namespace = settings.namespace,
-            tlsSocketFactoryProvider = tlsProvider,
-            deviceAuthProvider = authProvider
+            tlsSocketFactoryProvider = { TlsSupport.createSystemVerifiedSocketFactory() },
+            deviceAuthProvider = authProvider,
+            hmacKeyProvider = hmacKeyProvider
         )
     }
 
     fun saveSettings(settings: StoredMqttSettings) {
+        val validatedPort = settings.port
+            .takeIf { it in 1..65535 && it != MqttConfig.LEGACY_INSECURE_PORT }
+            ?: MqttConfig.DEFAULT_TLS_PORT
+
         prefs.edit()
             .putString(KEY_HOST, settings.host.trim().ifBlank { MqttConfig.DEFAULT_HOST })
-            .putInt(KEY_PORT, settings.port.coerceIn(1, 65535))
-            .putBoolean(KEY_USE_TLS, settings.useTls)
+            .putInt(KEY_PORT, validatedPort)
+            .putBoolean(KEY_USE_TLS, true)
             .putString(
                 KEY_NAMESPACE,
                 settings.namespace.trim().trim('/').ifBlank { MqttConfig.DEFAULT_NAMESPACE }

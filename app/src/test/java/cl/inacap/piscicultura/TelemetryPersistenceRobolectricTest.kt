@@ -9,11 +9,20 @@ import cl.inacap.piscicultura.data.repository.EstacionRepository
 import cl.inacap.piscicultura.data.repository.MqttTelemetryRecord
 import cl.inacap.piscicultura.data.repository.SaveReadingResult
 import cl.inacap.piscicultura.domain.Protocol
+import cl.inacap.piscicultura.mqtt.MqttConfig
+import cl.inacap.piscicultura.mqtt.MqttConfigStorage
+import cl.inacap.piscicultura.mqtt.MqttManager
+import cl.inacap.piscicultura.security.HmacCrypto
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -46,7 +55,7 @@ class TelemetryPersistenceRobolectricTest {
     }
 
     @Test
-    fun `room deduplicates by reading_id and flags AlreadyExists for re-ack`() = runBlocking {
+    fun `room deduplicates by reading_id and flags AlreadyExists for signed sync ack`() = runBlocking {
         val record = MqttTelemetryRecord(
             readingId = "esp32-read-001",
             seq = 10L,
@@ -73,6 +82,63 @@ class TelemetryPersistenceRobolectricTest {
         assertEquals("esp32-read-001", saved.first().readingId)
         assertNull(saved.first().timestampMs)
         assertFalse(saved.first().timestampMsOriginalAvailable)
+    }
+
+    @Test
+    fun `signed sync ack envelope is generated only after Room commit including duplicates`() = runBlocking {
+        val testKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val manager = MqttManager(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            config = MqttConfig(hmacKeyProvider = { testKey })
+        )
+
+        val validRec = MqttTelemetryRecord(
+            readingId = "ack-commit-1",
+            seq = 42L,
+            turbidez = 20.0f,
+            aireadorEncendido = false,
+            modoAireador = Protocol.VAL_OFF,
+            alimentadorActivo = false,
+            alimentadorPospuesto = false,
+            intervaloAlimentacionSeg = 30,
+            timestampMs = 1764096400000L,
+            uptimeMs = 5_000L,
+            isHistorical = true,
+            receivedAtMillis = 1000L
+        )
+        val blankIdRec = validRec.copy(readingId = "")
+
+        val firstSave = repository.saveReadingsBatchToLocal(listOf(validRec, blankIdRec))
+        assertEquals(1, firstSave.confirmedForAck.size)
+        assertEquals(1, firstSave.failedCount)
+
+        // Solo el registro confirmado en Room genera sobre /sync/ack firmado
+        val ackEnv = manager.buildSignedSyncAckEnvelope(
+            firstSave.confirmedForAck.first().readingId,
+            firstSave.confirmedForAck.first().seq
+        )
+        assertNotNull(ackEnv)
+        val verified = HmacCrypto.verifyAndUnwrapEnvelope(
+            ackEnv!!,
+            MqttConfig().topicSyncAck,
+            testKey
+        )
+        assertTrue(verified is HmacCrypto.VerifyResult.Verified)
+        val inner = JSONObject((verified as HmacCrypto.VerifyResult.Verified).innerPayload)
+        assertEquals("ack-commit-1", inner.getString("reading_id"))
+        assertEquals(42L, inner.getLong("seq"))
+        assertFalse(inner.has("boot_session"))
+        assertFalse(inner.has("counter"))
+
+        // Duplicado ya guardado vuelve a confirmarse para /sync/ack sin duplicar fila en Room
+        val dupSave = repository.saveReadingsBatchToLocal(listOf(validRec))
+        assertEquals(0, dupSave.savedNew.size)
+        assertEquals(1, dupSave.alreadyExists.size)
+        assertEquals(1, dupSave.confirmedForAck.size)
+        assertEquals(1, repository.observeTotalCount().first())
+
+        // Un reading_id vacío nunca genera /sync/ack
+        assertNull(manager.buildSignedSyncAckEnvelope("", 42L))
     }
 
     @Test
@@ -126,7 +192,6 @@ class TelemetryPersistenceRobolectricTest {
                 )
             )
         }
-        // Duplicados dentro del mismo lote y en un lote posterior
         for (i in 1..duplicateCount) {
             burst.add(burst[i - 1])
         }
@@ -137,7 +202,6 @@ class TelemetryPersistenceRobolectricTest {
         assertEquals(uniqueCount + duplicateCount, firstBatchResult.confirmedForAck.size)
         assertEquals(0, firstBatchResult.failedCount)
 
-        // Segundo lote con 20 duplicados ya guardados en Room: no reinserta pero confirma ACK
         val replayDuplicates = burst.take(duplicateCount)
         val secondBatchResult = repository.saveReadingsBatchToLocal(replayDuplicates)
         assertEquals(0, secondBatchResult.savedNew.size)
@@ -235,34 +299,38 @@ class TelemetryPersistenceRobolectricTest {
     }
 
     @Test
-    fun `mqtt config storage defaults to hivemq 1883 and supports save and reset`() {
+    fun `mqtt config storage defaults to hivemq TLS 8883 and blocks downgrade to 1883`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val storage = cl.inacap.piscicultura.mqtt.MqttConfigStorage(context)
+        val storage = MqttConfigStorage(context)
         val resetDefaults = storage.resetToDefaults()
 
         assertEquals("broker.hivemq.com", resetDefaults.host)
-        assertEquals(1883, resetDefaults.port)
-        assertFalse(resetDefaults.useTls)
+        assertEquals(8883, resetDefaults.port)
+        assertTrue(resetDefaults.useTls)
         assertEquals("inacap/ti3042/piscicultura_riffo_ruiz", resetDefaults.namespace)
+        assertEquals("", resetDefaults.username)
+        assertEquals("", resetDefaults.tokenOrPassword)
 
+        // Si alguien intenta guardar 1883 / useTls=false, el almacenamiento fuerza TLS 8883
         storage.saveSettings(
-            cl.inacap.piscicultura.mqtt.MqttConfigStorage.StoredMqttSettings(
+            MqttConfigStorage.StoredMqttSettings(
                 host = "mqtt.ejemplo.cl",
-                port = 8883,
-                useTls = true,
+                port = 1883,
+                useTls = false,
                 namespace = "/custom/estanque/",
-                username = "nodo1",
-                tokenOrPassword = "secret"
+                username = "",
+                tokenOrPassword = ""
             )
         )
         val loadedConfig = storage.loadConfig()
         assertEquals("ssl://mqtt.ejemplo.cl:8883", loadedConfig.brokerUri())
+        assertTrue(loadedConfig.useTls)
+        assertEquals(8883, loadedConfig.port)
         assertEquals("custom/estanque/telemetria", loadedConfig.topicTelemetria)
-        assertTrue(loadedConfig.deviceAuthProvider != null)
 
         storage.resetToDefaults()
         val afterReset = storage.loadConfig()
-        assertEquals("tcp://broker.hivemq.com:1883", afterReset.brokerUri())
+        assertEquals("ssl://broker.hivemq.com:8883", afterReset.brokerUri())
         assertEquals("inacap/ti3042/piscicultura_riffo_ruiz/comandos", afterReset.topicComandos)
     }
 }

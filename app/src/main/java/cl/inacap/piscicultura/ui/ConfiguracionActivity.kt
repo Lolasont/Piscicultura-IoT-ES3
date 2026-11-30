@@ -8,18 +8,22 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.doAfterTextChanged
 import cl.inacap.piscicultura.mqtt.MqttConfig
 import cl.inacap.piscicultura.mqtt.MqttConfigStorage
+import cl.inacap.piscicultura.security.HmacCrypto
+import cl.inacap.piscicultura.security.HmacKeyStore
 import com.example.R
 import com.example.databinding.ActivityConfiguracionBinding
 import com.google.android.material.snackbar.Snackbar
 
 /**
  * Pantalla de configuración MQTT centralizada.
- * Permite revisar o ajustar broker, puerto, namespace y parámetros preparados para TLS/autenticación.
+ * - Exige TLS (puerto 8883 por defecto, sin retroceso a 1883).
+ * - Solicita y almacena cifrada (Android Keystore) la clave HMAC-SHA256 de 64 caracteres hex ASCII.
  */
 class ConfiguracionActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityConfiguracionBinding
     private lateinit var configStorage: MqttConfigStorage
+    private lateinit var hmacKeyStore: HmacKeyStore
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -29,6 +33,7 @@ class ConfiguracionActivity : AppCompatActivity() {
 
         applySystemBarInsets()
         configStorage = MqttConfigStorage(this)
+        hmacKeyStore = HmacKeyStore(this)
 
         populateFields(configStorage.loadSettings())
         setupListeners()
@@ -46,10 +51,25 @@ class ConfiguracionActivity : AppCompatActivity() {
         binding.etConfigHost.setText(settings.host)
         binding.etConfigPort.setText(settings.port.toString())
         binding.etConfigNamespace.setText(settings.namespace)
-        binding.switchConfigTls.isChecked = settings.useTls
+        binding.switchConfigTls.isChecked = true
+        binding.switchConfigTls.isEnabled = false
         binding.etConfigUsername.setText(settings.username)
         binding.etConfigPassword.setText(settings.tokenOrPassword)
+
+        val currentHmacKey = hmacKeyStore.getKey()
+        if (!currentHmacKey.isNullOrBlank()) {
+            binding.etConfigHmacKey.setText(currentHmacKey)
+        }
+        updateHmacStatusLabel()
         updateTopicsPreview(settings.namespace)
+    }
+
+    private fun updateHmacStatusLabel() {
+        binding.tvConfigHmacStatus.text = when {
+            hmacKeyStore.isPersistedInKeystore() -> getString(R.string.config_hmac_status_saved)
+            hmacKeyStore.hasKey() -> getString(R.string.config_hmac_status_session)
+            else -> getString(R.string.config_hmac_status_missing)
+        }
     }
 
     private fun setupListeners() {
@@ -63,13 +83,8 @@ class ConfiguracionActivity : AppCompatActivity() {
             updateTopicsPreview(ns)
         }
 
-        binding.switchConfigTls.setOnCheckedChangeListener { _, isChecked ->
-            val currentPort = binding.etConfigPort.text?.toString()?.trim()?.toIntOrNull()
-            if (isChecked && currentPort == MqttConfig.DEFAULT_PORT) {
-                binding.etConfigPort.setText(MqttConfig.DEFAULT_TLS_PORT.toString())
-            } else if (!isChecked && currentPort == MqttConfig.DEFAULT_TLS_PORT) {
-                binding.etConfigPort.setText(MqttConfig.DEFAULT_PORT.toString())
-            }
+        binding.etConfigHmacKey.doAfterTextChanged {
+            binding.tilConfigHmacKey.error = null
         }
 
         binding.btnConfigSave.setOnClickListener {
@@ -82,6 +97,7 @@ class ConfiguracionActivity : AppCompatActivity() {
             binding.tilConfigHost.error = null
             binding.tilConfigPort.error = null
             binding.tilConfigNamespace.error = null
+            binding.tilConfigHmacKey.error = null
             setResult(RESULT_OK)
             Snackbar.make(binding.root, getString(R.string.config_reset_done), Snackbar.LENGTH_SHORT).show()
         }
@@ -91,7 +107,7 @@ class ConfiguracionActivity : AppCompatActivity() {
         val host = binding.etConfigHost.text?.toString()?.trim().orEmpty()
         val port = binding.etConfigPort.text?.toString()?.trim()?.toIntOrNull()
         val namespace = binding.etConfigNamespace.text?.toString()?.trim()?.trim('/').orEmpty()
-        val useTls = binding.switchConfigTls.isChecked
+        val hmacKeyInput = binding.etConfigHmacKey.text?.toString()?.trim().orEmpty()
         val username = binding.etConfigUsername.text?.toString()?.trim().orEmpty()
         val password = binding.etConfigPassword.text?.toString()?.trim().orEmpty()
 
@@ -103,7 +119,7 @@ class ConfiguracionActivity : AppCompatActivity() {
             binding.tilConfigHost.error = null
         }
 
-        if (port == null || port !in 1..65535) {
+        if (port == null || port !in 1..65535 || port == MqttConfig.LEGACY_INSECURE_PORT) {
             binding.tilConfigPort.error = getString(R.string.config_error_port)
             valid = false
         } else {
@@ -117,18 +133,32 @@ class ConfiguracionActivity : AppCompatActivity() {
             binding.tilConfigNamespace.error = null
         }
 
+        if (!HmacCrypto.isValidHmacKey(hmacKeyInput)) {
+            binding.tilConfigHmacKey.error = getString(R.string.config_error_hmac_key)
+            valid = false
+        } else {
+            binding.tilConfigHmacKey.error = null
+        }
+
         if (!valid) return
+
+        val saveHmac = hmacKeyStore.saveKey(hmacKeyInput)
+        if (saveHmac == HmacKeyStore.SaveResult.INVALID_KEY_FORMAT) {
+            binding.tilConfigHmacKey.error = getString(R.string.config_error_hmac_key)
+            return
+        }
 
         configStorage.saveSettings(
             MqttConfigStorage.StoredMqttSettings(
                 host = host,
                 port = port!!,
-                useTls = useTls,
+                useTls = true,
                 namespace = namespace,
                 username = username,
                 tokenOrPassword = password
             )
         )
+        updateHmacStatusLabel()
         setResult(RESULT_OK)
         finish()
     }
@@ -136,11 +166,11 @@ class ConfiguracionActivity : AppCompatActivity() {
     private fun updateTopicsPreview(namespace: String) {
         val clean = namespace.trim().trim('/').ifBlank { MqttConfig.DEFAULT_NAMESPACE }
         binding.tvConfigTopicsPreview.text = buildString {
-            append("• $clean/telemetria\n")
-            append("• $clean/comandos\n")
-            append("• $clean/respuestas\n")
-            append("• $clean/estado\n")
-            append("• $clean/sync/ack")
+            append("• $clean/telemetria (HMAC)\n")
+            append("• $clean/comandos (HMAC)\n")
+            append("• $clean/respuestas (HMAC)\n")
+            append("• $clean/sync/ack (HMAC)\n")
+            append("• $clean/estado (LWT orientativo sin firma)")
         }
     }
 }

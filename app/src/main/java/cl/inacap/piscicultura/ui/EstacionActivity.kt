@@ -24,12 +24,9 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Actividad Principal (Estación de Monitoreo vía MQTT).
- * - Observa StateFlow de EstacionViewModel en tiempo real sin bloquear el hilo principal.
- * - Muestra turbidez, temperatura ambiental (DHT11), aireador y alimentador en tiempo real.
- * - Permite controlar aireador, activar alimentador, cambiar el intervalo de alimentación y
- *   navegar a Historial y Configuración MQTT.
- * - Muestra respuestas ACK/ERR claras y conserva la última lectura si el ESP32 se desconecta.
+ * Actividad Principal (Estación de Monitoreo vía MQTT TLS + HMAC-SHA256).
+ * - Habilita controles únicamente tras telemetría en vivo firmada y reciente (nunca por /estado ni históricas).
+ * - Muestra errores claros ante clave faltante, fallos TLS, rechazo HMAC, timeout o desfase NTP.
  */
 class EstacionActivity : AppCompatActivity() {
 
@@ -160,7 +157,7 @@ class EstacionActivity : AppCompatActivity() {
         renderLastResponse(state)
         renderFeedIntervalSection(state)
         renderSyncAndHistoryCard(state)
-        updateRemoteControlsEnabled(state.isBrokerConnected && state.esp32Online)
+        updateRemoteControlsEnabled(state.controlsEnabled)
     }
 
     private fun renderBrokerAndEsp32Status(state: EstacionViewModel.UiState) {
@@ -179,19 +176,27 @@ class EstacionActivity : AppCompatActivity() {
 
         binding.tvMqttBrokerStatus.text = getString(R.string.estacion_broker_label, brokerText)
 
+        val lwtAdvisory = when (state.advisoryLwtOnline) {
+            true -> " " + getString(R.string.estacion_lwt_advisory_suffix, "online")
+            false -> " " + getString(R.string.estacion_lwt_advisory_suffix, "offline")
+            null -> ""
+        }
+
         val esp32Summary = when {
+            !state.isHmacKeyConfigured -> "Clave HMAC pendiente"
             !state.isBrokerConnected -> getString(R.string.estacion_mqtt_status_disconnected)
-            state.esp32Online -> getString(R.string.estacion_mqtt_esp32_online)
+            state.controlsEnabled -> getString(R.string.estacion_mqtt_esp32_online)
             state.hasReceivedAnyTelemetry -> getString(R.string.estacion_mqtt_esp32_offline)
             else -> getString(R.string.estacion_mqtt_esp32_waiting)
         }
-        binding.tvEsp32StatusDetail.text = getString(R.string.estacion_esp32_label, esp32Summary)
+        binding.tvEsp32StatusDetail.text = getString(R.string.estacion_esp32_label, "$esp32Summary$lwtAdvisory")
         binding.tvEsp32StatusDetail.setTextColor(
             ContextCompat.getColor(
                 this,
                 when {
-                    state.isBrokerConnected && state.esp32Online -> R.color.status_ok
-                    state.isBrokerConnected && state.hasReceivedAnyTelemetry && !state.esp32Online -> R.color.status_alert
+                    !state.isHmacKeyConfigured -> R.color.status_warning
+                    state.isBrokerConnected && state.controlsEnabled -> R.color.status_ok
+                    state.isBrokerConnected && state.hasReceivedAnyTelemetry && !state.controlsEnabled -> R.color.status_alert
                     state.isBrokerConnected -> R.color.status_warning
                     else -> R.color.md_theme_onSurfaceVariant
                 }
@@ -199,12 +204,17 @@ class EstacionActivity : AppCompatActivity() {
         )
 
         when {
-            state.isBrokerConnected && state.esp32Online -> {
+            !state.isHmacKeyConfigured -> {
+                binding.tvEstacionConnectionStatus.text = getString(R.string.estacion_banner_hmac_missing_title)
+                binding.tvEstacionConnectionStatus.setTextColor(ContextCompat.getColor(this, R.color.status_warning))
+                binding.viewConnectionDot.setBackgroundResource(R.drawable.circle_status_inactive)
+            }
+            state.isBrokerConnected && state.controlsEnabled -> {
                 binding.tvEstacionConnectionStatus.text = getString(R.string.estacion_mqtt_esp32_online)
                 binding.tvEstacionConnectionStatus.setTextColor(ContextCompat.getColor(this, R.color.status_ok))
                 binding.viewConnectionDot.setBackgroundResource(R.drawable.circle_status_connected)
             }
-            state.isBrokerConnected && state.hasReceivedAnyTelemetry && !state.esp32Online -> {
+            state.isBrokerConnected && state.hasReceivedAnyTelemetry && !state.controlsEnabled -> {
                 binding.tvEstacionConnectionStatus.text = getString(R.string.estacion_banner_esp32_offline_title)
                 binding.tvEstacionConnectionStatus.setTextColor(ContextCompat.getColor(this, R.color.status_alert))
                 binding.viewConnectionDot.setBackgroundResource(R.drawable.circle_status_inactive)
@@ -248,6 +258,22 @@ class EstacionActivity : AppCompatActivity() {
 
     private fun renderStatusBanner(state: EstacionViewModel.UiState) {
         when {
+            !state.isHmacKeyConfigured -> {
+                binding.cardStatusBanner.setBackgroundResource(R.drawable.bg_banner_warning)
+                binding.imgBannerStatus.setImageResource(R.drawable.ic_warning)
+                binding.imgBannerStatus.imageTintList = ContextCompat.getColorStateList(this, R.color.status_warning)
+                binding.tvBannerTitle.text = getString(R.string.estacion_banner_hmac_missing_title)
+                binding.tvBannerTitle.setTextColor(ContextCompat.getColor(this, R.color.status_warning))
+                binding.tvBannerDesc.text = getString(R.string.estacion_banner_hmac_missing_desc)
+            }
+            state.brokerState is MqttManager.BrokerConnectionState.Error -> {
+                binding.cardStatusBanner.setBackgroundResource(R.drawable.bg_banner_alert)
+                binding.imgBannerStatus.setImageResource(R.drawable.ic_warning)
+                binding.imgBannerStatus.imageTintList = ContextCompat.getColorStateList(this, R.color.status_alert)
+                binding.tvBannerTitle.text = getString(R.string.estacion_banner_alert_title)
+                binding.tvBannerTitle.setTextColor(ContextCompat.getColor(this, R.color.status_alert))
+                binding.tvBannerDesc.text = state.brokerState.reason
+            }
             !state.isBrokerConnected -> {
                 binding.cardStatusBanner.setBackgroundResource(R.drawable.bg_banner_info)
                 binding.imgBannerStatus.setImageResource(R.drawable.ic_info)
@@ -260,19 +286,22 @@ class EstacionActivity : AppCompatActivity() {
                     else -> getString(R.string.estacion_mqtt_status_disconnected)
                 }
                 binding.tvBannerTitle.setTextColor(ContextCompat.getColor(this, R.color.md_theme_primary))
-                binding.tvBannerDesc.text = if (state.hasReceivedAnyTelemetry) {
-                    getString(R.string.estacion_banner_esp32_offline_desc)
-                } else {
-                    getString(R.string.estacion_banner_waiting_desc)
+                val reconnectError = (state.brokerState as? MqttManager.BrokerConnectionState.Reconnecting)?.lastError
+                binding.tvBannerDesc.text = when {
+                    !reconnectError.isNullOrBlank() -> reconnectError
+                    state.hasReceivedAnyTelemetry -> getString(R.string.estacion_banner_esp32_offline_desc)
+                    else -> getString(R.string.estacion_banner_waiting_desc)
                 }
             }
-            state.hasReceivedAnyTelemetry && !state.esp32Online -> {
+            !state.controlsEnabled && state.hasReceivedAnyTelemetry -> {
                 binding.cardStatusBanner.setBackgroundResource(R.drawable.bg_banner_alert)
                 binding.imgBannerStatus.setImageResource(R.drawable.ic_warning)
                 binding.imgBannerStatus.imageTintList = ContextCompat.getColorStateList(this, R.color.status_alert)
                 binding.tvBannerTitle.text = getString(R.string.estacion_banner_esp32_offline_title)
                 binding.tvBannerTitle.setTextColor(ContextCompat.getColor(this, R.color.status_alert))
-                binding.tvBannerDesc.text = getString(R.string.estacion_banner_esp32_offline_desc)
+                binding.tvBannerDesc.text = state.controlBlockReason
+                    ?: state.lastSecurityNotice
+                    ?: getString(R.string.estacion_banner_esp32_offline_desc)
             }
             state.hasReceivedAnyTelemetry -> {
                 val turbOutOfRange = (state.turbidez ?: 0f) > 60.0f
@@ -318,6 +347,15 @@ class EstacionActivity : AppCompatActivity() {
                         binding.tvBannerTitle.setTextColor(ContextCompat.getColor(this, R.color.status_warning))
                         binding.tvBannerDesc.text = "El sensor ambiental DHT11 reportó error de lectura."
                     }
+                    state.rejectedMacCount > 0 && state.lastSecurityNotice != null -> {
+                        binding.cardStatusBanner.setBackgroundResource(R.drawable.bg_banner_warning)
+                        binding.imgBannerStatus.setImageResource(R.drawable.ic_warning)
+                        binding.imgBannerStatus.imageTintList =
+                            ContextCompat.getColorStateList(this, R.color.status_warning)
+                        binding.tvBannerTitle.text = getString(R.string.estacion_banner_ok_title)
+                        binding.tvBannerTitle.setTextColor(ContextCompat.getColor(this, R.color.status_ok))
+                        binding.tvBannerDesc.text = "${state.lastSecurityNotice} (${state.rejectedMacCount} descartados)"
+                    }
                     else -> {
                         binding.cardStatusBanner.setBackgroundResource(R.drawable.bg_banner_ok)
                         binding.imgBannerStatus.setImageResource(R.drawable.ic_check_circle)
@@ -335,7 +373,9 @@ class EstacionActivity : AppCompatActivity() {
                 binding.imgBannerStatus.imageTintList = ContextCompat.getColorStateList(this, R.color.md_theme_primary)
                 binding.tvBannerTitle.text = getString(R.string.estacion_banner_waiting_title)
                 binding.tvBannerTitle.setTextColor(ContextCompat.getColor(this, R.color.md_theme_primary))
-                binding.tvBannerDesc.text = getString(R.string.estacion_mqtt_esp32_waiting)
+                binding.tvBannerDesc.text = state.lastSecurityNotice
+                    ?: state.controlBlockReason
+                    ?: getString(R.string.estacion_mqtt_esp32_waiting)
             }
         }
     }
@@ -344,12 +384,12 @@ class EstacionActivity : AppCompatActivity() {
         if (state.hasReceivedAnyTelemetry && state.lastTelemetryAtMillis > 0L) {
             val formattedTime = timeFormat.format(Date(state.lastTelemetryAtMillis))
             val relative = formatRelativeSeconds(state.secondsSinceLastTelemetry)
-            binding.tvUltimaActualizacion.text = "Última lectura: $formattedTime ($relative)"
+            binding.tvUltimaActualizacion.text = "Recibido: $formattedTime ($relative)"
         } else {
             binding.tvUltimaActualizacion.text = getString(R.string.estacion_waiting_telemetry)
         }
 
-        val showOfflineWarning = state.hasReceivedAnyTelemetry && !state.esp32Online
+        val showOfflineWarning = state.hasReceivedAnyTelemetry && !state.controlsEnabled
         binding.tvAlertaDesactualizado.visibility = if (showOfflineWarning) View.VISIBLE else View.GONE
         binding.tvUltimaActualizacion.setTextColor(
             ContextCompat.getColor(
@@ -410,19 +450,19 @@ class EstacionActivity : AppCompatActivity() {
         if (sensorError) {
             binding.tvTempValor.text = getString(R.string.estacion_temp_unavailable)
             binding.tvTempValor.textSize = 16f
-            binding.tvTempValor.setTextColor(if (state.esp32Online) warningColor else neutralColor)
+            binding.tvTempValor.setTextColor(if (state.controlsEnabled) warningColor else neutralColor)
             binding.tvTempEstadoRango.text = if (state.sensorEstado.equals("error", ignoreCase = true)) {
                 "$sensorName • Error de lectura"
             } else {
                 getString(R.string.estacion_temp_sensor_error)
             }
-            binding.tvTempEstadoRango.setTextColor(if (state.esp32Online) alertColor else neutralColor)
+            binding.tvTempEstadoRango.setTextColor(if (state.controlsEnabled) alertColor else neutralColor)
             binding.imgTempIcon.imageTintList = ContextCompat.getColorStateList(
                 this,
-                if (state.esp32Online) R.color.status_warning else R.color.md_theme_onSurfaceVariant
+                if (state.controlsEnabled) R.color.status_warning else R.color.md_theme_onSurfaceVariant
             )
-            binding.cardEstacionTemp.strokeColor = if (state.esp32Online) warningColor else outlineColor
-            binding.cardEstacionTemp.strokeWidth = ((if (state.esp32Online) 1.5f else 1f) * density).toInt()
+            binding.cardEstacionTemp.strokeColor = if (state.controlsEnabled) warningColor else outlineColor
+            binding.cardEstacionTemp.strokeWidth = ((if (state.controlsEnabled) 1.5f else 1f) * density).toInt()
             return
         }
 
@@ -434,7 +474,7 @@ class EstacionActivity : AppCompatActivity() {
         binding.tvTempValor.textSize = 24f
         binding.tvTempValor.setTextColor(
             when {
-                !state.esp32Online -> neutralColor
+                !state.controlsEnabled -> neutralColor
                 outOfRange -> alertColor
                 else -> primaryColor
             }
@@ -447,7 +487,7 @@ class EstacionActivity : AppCompatActivity() {
         }
         binding.tvTempEstadoRango.setTextColor(
             when {
-                !state.esp32Online -> neutralColor
+                !state.controlsEnabled -> neutralColor
                 outOfRange -> alertColor
                 else -> okColor
             }
@@ -455,13 +495,13 @@ class EstacionActivity : AppCompatActivity() {
         binding.imgTempIcon.imageTintList = ContextCompat.getColorStateList(
             this,
             when {
-                !state.esp32Online -> R.color.md_theme_onSurfaceVariant
+                !state.controlsEnabled -> R.color.md_theme_onSurfaceVariant
                 outOfRange -> R.color.status_alert
                 else -> R.color.md_theme_primary
             }
         )
-        binding.cardEstacionTemp.strokeColor = if (state.esp32Online && outOfRange) alertColor else outlineColor
-        binding.cardEstacionTemp.strokeWidth = ((if (state.esp32Online && outOfRange) 2f else 1f) * density).toInt()
+        binding.cardEstacionTemp.strokeColor = if (state.controlsEnabled && outOfRange) alertColor else outlineColor
+        binding.cardEstacionTemp.strokeWidth = ((if (state.controlsEnabled && outOfRange) 2f else 1f) * density).toInt()
     }
 
     private fun renderTelemetryCards(state: EstacionViewModel.UiState) {
@@ -491,7 +531,6 @@ class EstacionActivity : AppCompatActivity() {
             return
         }
 
-        // Conserva la última lectura válida incluso cuando el ESP32 pasa a desconectado
         val turb = state.turbidez ?: 0f
         binding.tvTurbValor.text = String.format(Locale.getDefault(), "%.1f %%", turb)
         val turbExcedida = turb > 60.0f
@@ -499,7 +538,7 @@ class EstacionActivity : AppCompatActivity() {
             ContextCompat.getColor(
                 this,
                 when {
-                    !state.esp32Online -> R.color.md_theme_onSurfaceVariant
+                    !state.controlsEnabled -> R.color.md_theme_onSurfaceVariant
                     turbExcedida -> R.color.status_alert
                     else -> R.color.md_theme_primary
                 }
@@ -510,25 +549,25 @@ class EstacionActivity : AppCompatActivity() {
             ContextCompat.getColor(
                 this,
                 when {
-                    !state.esp32Online -> R.color.md_theme_onSurfaceVariant
+                    !state.controlsEnabled -> R.color.md_theme_onSurfaceVariant
                     turbExcedida -> R.color.status_alert
                     else -> R.color.status_ok
                 }
             )
         )
-        binding.cardEstacionTurb.strokeColor = if (state.esp32Online && turbExcedida) alertColor else outlineColor
-        binding.cardEstacionTurb.strokeWidth = ((if (state.esp32Online && turbExcedida) 2f else 1f) * density).toInt()
+        binding.cardEstacionTurb.strokeColor = if (state.controlsEnabled && turbExcedida) alertColor else outlineColor
+        binding.cardEstacionTurb.strokeWidth = ((if (state.controlsEnabled && turbExcedida) 2f else 1f) * density).toInt()
 
         val aireadorOn = state.aireadorEncendido == true
         binding.tvAireadorValor.text = if (aireadorOn) "ENCENDIDO" else "APAGADO"
         binding.tvAireadorValor.setTextColor(
             when {
-                !state.esp32Online -> neutralColor
+                !state.controlsEnabled -> neutralColor
                 aireadorOn -> alertColor
                 else -> okColor
             }
         )
-        binding.tvAireadorModoDisplay.text = if (state.esp32Online) {
+        binding.tvAireadorModoDisplay.text = if (state.controlsEnabled) {
             getString(R.string.estacion_aerator_direct_label)
         } else {
             getString(R.string.estacion_aerator_last_state)
@@ -539,7 +578,7 @@ class EstacionActivity : AppCompatActivity() {
             state.alimentadorActivo == true -> {
                 binding.tvAlimentadorValor.text = "DISPENSANDO"
                 binding.tvAlimentadorValor.setTextColor(
-                    if (state.esp32Online) alertColor else neutralColor
+                    if (state.controlsEnabled) alertColor else neutralColor
                 )
                 binding.tvAlimentadorMensajeDisplay.text = "Dispensando alimento..."
                 binding.tvAlimentadorMensajeDisplay.setTextColor(neutralColor)
@@ -549,7 +588,7 @@ class EstacionActivity : AppCompatActivity() {
                 binding.tvAlimentadorValor.setTextColor(
                     ContextCompat.getColor(
                         this,
-                        if (state.esp32Online) R.color.status_warning else R.color.md_theme_onSurfaceVariant
+                        if (state.controlsEnabled) R.color.status_warning else R.color.md_theme_onSurfaceVariant
                     )
                 )
                 binding.tvAlimentadorMensajeDisplay.text = "En espera (aireador encendido)"
@@ -558,12 +597,12 @@ class EstacionActivity : AppCompatActivity() {
             else -> {
                 binding.tvAlimentadorValor.text = "EN ESPERA"
                 binding.tvAlimentadorValor.setTextColor(
-                    if (state.esp32Online) okColor else neutralColor
+                    if (state.controlsEnabled) okColor else neutralColor
                 )
                 val segs = state.proxAlimentacionSeg
                 val intervalo = state.intervaloAlimentacionSeg
                 binding.tvAlimentadorMensajeDisplay.text = when {
-                    !state.esp32Online && intervalo != null -> "Último intervalo: $intervalo s"
+                    !state.controlsEnabled && intervalo != null -> "Último intervalo: $intervalo s"
                     segs != null -> "Próxima comida en: $segs s"
                     intervalo != null -> "Cada $intervalo s"
                     else -> "Operativo"
@@ -580,43 +619,60 @@ class EstacionActivity : AppCompatActivity() {
     }
 
     private fun renderLastResponse(state: EstacionViewModel.UiState) {
+        val timeoutMsg = state.commandTimeoutMessage
         val correlated = state.lastCorrelatedResponse
-        if (correlated == null) {
-            binding.tvLastResponseBadge.text = "--"
-            binding.tvLastResponseBadge.setTextColor(ContextCompat.getColor(this, R.color.md_theme_onSurfaceVariant))
-            binding.tvLastResponseMessage.text = getString(R.string.estacion_response_none)
-            binding.tvLastResponseTime.visibility = View.GONE
-        } else {
-            val resp = correlated.response
-            val badgeColor = ContextCompat.getColor(
-                this,
-                if (resp.isSuccess) R.color.status_ok else R.color.status_alert
-            )
-            binding.tvLastResponseBadge.text = "${resp.tipo}: ${resp.codigo}"
-            binding.tvLastResponseBadge.setTextColor(badgeColor)
 
-            val friendlyDesc = Protocol.describeResponseCode(resp.codigo, resp.isSuccess)
-            val shortId = if (resp.id.length > 8) "${resp.id.take(8)}…" else resp.id
-            val matched = correlated.matchedCommand
-            binding.tvLastResponseMessage.text = when {
-                matched != null -> getString(R.string.estacion_response_correlated, matched.description, friendlyDesc)
-                resp.id.isNotBlank() -> getString(R.string.estacion_response_uncorrelated, friendlyDesc, shortId)
-                else -> friendlyDesc
+        when {
+            state.isCommandPending -> {
+                binding.tvLastResponseBadge.text = "PENDIENTE"
+                binding.tvLastResponseBadge.setTextColor(ContextCompat.getColor(this, R.color.status_warning))
+                binding.tvLastResponseMessage.text = getString(R.string.estacion_response_pending)
+                binding.tvLastResponseTime.visibility = View.GONE
             }
-
-            val formattedTime = timeFormat.format(Date(resp.receivedAtMillis))
-            val uptimeMs = resp.uptimeMs
-            binding.tvLastResponseTime.text = if (uptimeMs != null) {
-                val uptimeSec = (uptimeMs / 1000L).toInt()
-                getString(
-                    R.string.estacion_response_time_uptime,
-                    formattedTime,
-                    formatDurationWords(uptimeSec)
+            !timeoutMsg.isNullOrBlank() -> {
+                binding.tvLastResponseBadge.text = "TIMEOUT"
+                binding.tvLastResponseBadge.setTextColor(ContextCompat.getColor(this, R.color.status_alert))
+                binding.tvLastResponseMessage.text = timeoutMsg
+                binding.tvLastResponseTime.visibility = View.GONE
+            }
+            correlated == null -> {
+                binding.tvLastResponseBadge.text = "--"
+                binding.tvLastResponseBadge.setTextColor(ContextCompat.getColor(this, R.color.md_theme_onSurfaceVariant))
+                binding.tvLastResponseMessage.text = getString(R.string.estacion_response_none)
+                binding.tvLastResponseTime.visibility = View.GONE
+            }
+            else -> {
+                val resp = correlated.response
+                val badgeColor = ContextCompat.getColor(
+                    this,
+                    if (resp.isSuccess) R.color.status_ok else R.color.status_alert
                 )
-            } else {
-                getString(R.string.estacion_response_time_prefix, formattedTime)
+                binding.tvLastResponseBadge.text = "${resp.tipo}: ${resp.codigo}"
+                binding.tvLastResponseBadge.setTextColor(badgeColor)
+
+                val friendlyDesc = Protocol.describeResponseCode(resp.codigo, resp.isSuccess)
+                val shortId = if (resp.id.length > 8) "${resp.id.take(8)}…" else resp.id
+                val matched = correlated.matchedCommand
+                binding.tvLastResponseMessage.text = when {
+                    matched != null -> getString(R.string.estacion_response_correlated, matched.description, friendlyDesc)
+                    resp.id.isNotBlank() -> getString(R.string.estacion_response_uncorrelated, friendlyDesc, shortId)
+                    else -> friendlyDesc
+                }
+
+                val formattedTime = timeFormat.format(Date(resp.receivedAtMillis))
+                val uptimeMs = resp.uptimeMs
+                binding.tvLastResponseTime.text = if (uptimeMs != null) {
+                    val uptimeSec = (uptimeMs / 1000L).toInt()
+                    getString(
+                        R.string.estacion_response_time_uptime,
+                        formattedTime,
+                        formatDurationWords(uptimeSec)
+                    )
+                } else {
+                    getString(R.string.estacion_response_time_prefix, formattedTime)
+                }
+                binding.tvLastResponseTime.visibility = View.VISIBLE
             }
-            binding.tvLastResponseTime.visibility = View.VISIBLE
         }
     }
 
