@@ -1,0 +1,6 @@
+{
+  "name": "Piscicultura IoT",
+  "description": "Panel de monitoreo y control IoT para piscicultura vía MQTT con ESP32, sensor DHT11 y persistencia local en Room.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

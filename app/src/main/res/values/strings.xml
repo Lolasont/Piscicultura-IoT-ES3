@@ -1,0 +1,124 @@
+<resources>
+    <string name="app_name">Piscicultura IoT</string>
+
+    <!-- Navegación principal -->
+    <string name="nav_monitoring">Monitoreo</string>
+    <string name="nav_history">Historial</string>
+    <string name="nav_settings">Configuración</string>
+
+    <!-- Pantalla Panel de control (Estación MQTT) -->
+    <string name="estacion_chip_header">MONITOR DE ESTANQUE</string>
+    <string name="estacion_device_prompt">Conexión con el Estanque</string>
+    <string name="estacion_btn_connect">Conectar</string>
+    <string name="estacion_btn_disconnect">Desconectar</string>
+
+    <string name="estacion_broker_label">Servidor MQTT: %1$s</string>
+    <string name="estacion_esp32_label">Estanque (ESP32): %1$s</string>
+
+    <string name="estacion_mqtt_status_disconnected">Desconectado</string>
+    <string name="estacion_mqtt_status_connecting">Conectando a %1$s…</string>
+    <string name="estacion_mqtt_status_connected">Conectado (%1$s)</string>
+    <string name="estacion_mqtt_status_reconnecting">Reconectando en %1$d s (intento %2$d)…</string>
+    <string name="estacion_mqtt_esp32_online">ESP32 en línea</string>
+    <string name="estacion_mqtt_esp32_waiting">Esperando señal del ESP32…</string>
+    <string name="estacion_mqtt_esp32_offline">Sin señal (última lectura conservada)</string>
+
+    <string name="estacion_banner_ok_title">Todo en orden</string>
+    <string name="estacion_banner_ok_desc">Temperatura, turbidez y equipos operando dentro de parámetros normales.</string>
+    <string name="estacion_banner_alert_title">Atención requerida</string>
+    <string name="estacion_banner_waiting_title">Esperando datos del estanque…</string>
+    <string name="estacion_banner_waiting_desc">Conectando al servidor MQTT para recibir lecturas en tiempo real.</string>
+    <string name="estacion_banner_esp32_offline_title">Estanque sin conexión</string>
+    <string name="estacion_banner_esp32_offline_desc">El controlador ESP32 dejó de transmitir. Se conserva la última lectura recibida.</string>
+
+    <string name="estacion_card_temp_title">Temp. ambiental</string>
+    <string name="estacion_temp_unavailable">Sensor no disponible</string>
+    <string name="estacion_temp_sensor_error">DHT11 • Error de lectura</string>
+    <string name="estacion_temp_sensor_ok_normal">Normal • %1$s</string>
+    <string name="estacion_temp_sensor_ok_alert">Fuera de rango • %1$s</string>
+    <string name="estacion_temp_no_sensor_note">Sin datos del DHT11</string>
+    <string name="estacion_temp_ideal_label">DHT11 ambiental (18.0–26.0 °C)</string>
+    <string name="estacion_temp_range_label">Ambiental (%1$s): %2$.1f–%3$.1f °C</string>
+    <string name="estacion_card_turb_title">Turbidez</string>
+    <string name="estacion_turb_ideal_label">Ideal: menos de 60 %</string>
+    <string name="estacion_card_aerator_title">Aireador</string>
+    <string name="estacion_card_feeder_title">Alimentador</string>
+
+    <string name="estacion_response_section_title">Confirmación de órdenes</string>
+    <string name="estacion_response_none">Sin órdenes confirmadas aún</string>
+    <string name="estacion_response_time_prefix">Respondido a las %1$s</string>
+    <string name="estacion_response_time_uptime">Respondido a las %1$s • equipo activo hace %2$s</string>
+    <string name="estacion_response_correlated">%1$s — %2$s</string>
+    <string name="estacion_response_uncorrelated">%1$s (ID %2$s)</string>
+
+    <string name="estacion_remote_actions_title">Control de equipos</string>
+    <string name="estacion_btn_feed_now">Dar alimento ahora</string>
+    <string name="estacion_aerator_mode_title">Control del aireador:</string>
+    <string name="estacion_btn_mode_on">Encender</string>
+    <string name="estacion_btn_mode_off">Apagar</string>
+    <string name="estacion_aerator_mode_note">El aireador se opera directamente desde aquí. Si permanece encendido, el controlador pospone la alimentación automática para evitar dispersar el alimento.</string>
+    <string name="estacion_aerator_direct_label">Control directo activo</string>
+    <string name="estacion_aerator_last_state">Último estado registrado</string>
+
+    <string name="estacion_feed_interval_title">Intervalo de alimentación (segundos):</string>
+    <string name="estacion_feed_interval_current">Intervalo configurado: %1$d s</string>
+    <string name="estacion_feed_interval_unknown">Intervalo configurado: sin confirmar</string>
+    <string name="estacion_feed_interval_hint">Segundos (5 a 300)</string>
+    <string name="estacion_feed_interval_apply">Aplicar</string>
+    <string name="estacion_feed_interval_15s">15 s</string>
+    <string name="estacion_feed_interval_30s">30 s</string>
+    <string name="estacion_feed_interval_60s">60 s</string>
+
+    <string name="estacion_waiting_telemetry">Esperando datos del estanque...</string>
+    <string name="estacion_data_outdated_warning">⚠ Sin transmisión reciente</string>
+    <string name="estacion_timestamp_original">Lectura original: %1$s</string>
+    <string name="estacion_timestamp_unavailable">Hora original no disponible</string>
+
+    <!-- Almacenamiento local y gráficas -->
+    <string name="estacion_sync_section_title">Registro local y tendencias</string>
+    <string name="estacion_sync_status_empty">Sin lecturas guardadas aún</string>
+    <string name="estacion_sync_status_saved">Lecturas respaldadas en el dispositivo</string>
+    <string name="estacion_sync_processing_burst">Sincronizando lecturas recuperadas…</string>
+    <string name="estacion_local_counts">Total guardadas: %1$d • En vivo: %2$d • Históricas: %3$d</string>
+    <string name="estacion_sync_btn_history">Ver historial completo (%1$d)</string>
+    <string name="estacion_chart_title">Tendencia de turbidez</string>
+    <string name="estacion_chart_empty">Sin puntos suficientes para graficar</string>
+    <string name="estacion_temp_chart_title">Tendencia de temperatura ambiental</string>
+    <string name="estacion_temp_chart_empty">Sin lecturas válidas de temperatura aún</string>
+    <string name="estacion_history_preview_title">Últimas lecturas registradas</string>
+    <string name="estacion_history_preview_empty">Las lecturas recibidas del estanque aparecerán aquí.</string>
+
+    <!-- Pantalla Historial de Lecturas -->
+    <string name="btn_volver">← Volver</string>
+    <string name="historial_title">Historial de lecturas</string>
+    <string name="historial_filter_all">Todas</string>
+    <string name="historial_filter_live">En vivo</string>
+    <string name="historial_filter_historical">Históricas</string>
+    <string name="historial_empty">No hay lecturas para el filtro seleccionado.</string>
+    <string name="historial_badge_live">En vivo</string>
+    <string name="historial_badge_historical">Histórica</string>
+    <string name="historial_uptime_available">uptime: %1$s</string>
+    <string name="historial_uptime_unavailable">uptime: no disponible</string>
+    <string name="historial_received_at">Recibido: %1$s</string>
+
+    <!-- Pantalla Configuración MQTT -->
+    <string name="config_title">Configuración MQTT</string>
+    <string name="config_broker_section">Servidor y canal del estanque</string>
+    <string name="config_broker_subtitle">Parámetros centralizados de conexión con el controlador ESP32. Por defecto usa HiveMQ público (1883).</string>
+    <string name="config_host_hint">Host o dirección del broker</string>
+    <string name="config_port_hint">Puerto TCP / TLS</string>
+    <string name="config_namespace_hint">Namespace MQTT</string>
+    <string name="config_tls_switch">Cifrado TLS (puerto 8883)</string>
+    <string name="config_tls_helper">Activa TLS cuando utilices un broker privado compatible con SSL/TLS.</string>
+    <string name="config_auth_section">Credenciales de dispositivo (opcional)</string>
+    <string name="config_auth_helper">Déjalo vacío para HiveMQ público; complétalo si tu broker exige usuario o token.</string>
+    <string name="config_username_hint">Usuario MQTT (opcional)</string>
+    <string name="config_password_hint">Contraseña o token (opcional)</string>
+    <string name="config_topics_title">Tópicos activos del protocolo</string>
+    <string name="config_btn_save">Guardar y reconectar</string>
+    <string name="config_btn_reset">Restablecer valores por defecto</string>
+    <string name="config_reset_done">Configuración restablecida a HiveMQ por defecto</string>
+    <string name="config_error_host">Ingresa un host válido</string>
+    <string name="config_error_port">Ingresa un puerto entre 1 y 65535</string>
+    <string name="config_error_namespace">El namespace no puede quedar vacío</string>
+</resources>

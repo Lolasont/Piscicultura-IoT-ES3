@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Permisos mínimos de red para comunicación MQTT con el ESP32 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Piscicultura"
+        tools:targetApi="31">
+
+        <!-- Actividad Principal / Launcher: Estación de Monitoreo MQTT -->
+        <activity
+            android:name="cl.inacap.piscicultura.ui.EstacionActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.Piscicultura">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Historial local persistente de lecturas Room -->
+        <activity
+            android:name="cl.inacap.piscicultura.ui.HistorialActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:label="@string/historial_title"
+            android:theme="@style/Theme.Piscicultura" />
+
+        <!-- Configuración centralizada de conexión MQTT y futuro TLS -->
+        <activity
+            android:name="cl.inacap.piscicultura.ui.ConfiguracionActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:label="@string/config_title"
+            android:theme="@style/Theme.Piscicultura" />
+
+    </application>
+
+</manifest>
